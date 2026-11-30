@@ -14,6 +14,7 @@ from scipy.sparse import save_npz
 from torch_geometric.data import HeteroData
 
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+from anemoi.models.layers.graph_provider import StaticGraphProvider
 
 
 def test_projection_graph_provider_preserves_row_normalized_weights() -> None:
@@ -223,3 +224,16 @@ def test_projection_graph_provider_loads_npz_as_csr(tmp_path) -> None:
     edges = provider.get_edges()
     assert edges.layout == torch.sparse_csr
     assert torch.allclose(edges.to_dense(), expected)
+
+
+def test_static_graph_provider_dst_coverage_marks_nodes_with_incoming_edges() -> None:
+    graph = HeteroData()
+    graph["src", "to", "dst"].edge_index = torch.tensor([[0, 1, 2, 0], [3, 0, 3, 1]])
+    graph["src", "to", "dst"].length = torch.rand(4, 1)
+    provider = StaticGraphProvider(
+        graph=graph["src", "to", "dst"], edge_attributes=["length"], src_size=3, dst_size=5, trainable_size=0
+    )
+
+    expected = torch.tensor([True, True, False, True, False]).unsqueeze(-1)
+    assert torch.equal(provider.get_dst_coverage(batch_size=1), expected)
+    assert torch.equal(provider.get_dst_coverage(batch_size=2), expected.repeat(2, 1))

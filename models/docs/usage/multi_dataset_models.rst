@@ -229,12 +229,18 @@ Available aggregators (in ``anemoi.models.layers.aggregator``):
    fine-tuning. With ``value_init_scale: 0.0``, the new dataset's encoder
    gets no gradient at first.
 
+   An encoder outputs a latent at every hidden node, also where it has no
+   edges. With ``mask_uncovered_nodes: true`` each non-principal dataset
+   updates only the hidden nodes its encoder has edges into; elsewhere its
+   block is an exact identity throughout training.
+
    .. code:: yaml
 
       latent_aggregator:
         _target_: anemoi.models.layers.aggregator.GatedFusionAggregator
         principal_source: era5
         value_init_scale: null
+        mask_uncovered_nodes: false
         gradient_checkpointing: false
 
 *********************************

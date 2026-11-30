@@ -267,3 +267,24 @@ def test_gated_fusion_aggregator_validates_sources() -> None:
         _gated_aggregator()(torch.randn(6, 3), {"aux_a": torch.randn(6, 4)})
     with pytest.raises(ValueError, match="must be non-negative"):
         _gated_aggregator(value_init_scale=-1.0)
+
+
+@pytest.mark.parametrize("gradient_checkpointing", [False, True])
+def test_gated_fusion_aggregator_masks_uncovered_nodes(gradient_checkpointing: bool) -> None:
+    aggregator = _gated_aggregator(mask_uncovered_nodes=True, gradient_checkpointing=gradient_checkpointing)
+    unmasked = _gated_aggregator()
+    latents = {name: torch.randn(6, 4, requires_grad=True) for name in ("principal", "aux_a")}
+    covered = torch.tensor([True, True, False, True, False, False])
+    coverage = {"principal": torch.ones(6, 1, dtype=torch.bool), "aux_a": covered.unsqueeze(-1)}
+    hidden = torch.randn(6, 3)
+
+    output = aggregator(hidden, latents, source_coverage=coverage)
+    assert torch.equal(output[~covered], latents["principal"][~covered])
+    torch.testing.assert_close(output[covered], unmasked(hidden, latents)[covered])
+
+    output.square().sum().backward()
+    assert torch.count_nonzero(latents["aux_a"].grad[~covered]) == 0
+    assert torch.count_nonzero(latents["aux_a"].grad[covered]) > 0
+
+    with pytest.raises(ValueError, match="requires source_coverage"):
+        aggregator(hidden, latents)

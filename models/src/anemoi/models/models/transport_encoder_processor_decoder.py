@@ -335,7 +335,8 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             x_data_latent_dict[dataset_name] = x_data_latent
 
         # Combine all dataset latents
-        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents)
+        source_coverage = self._get_source_coverage(dataset_latents, batch_size, shard_sizes_hidden, model_comm_group)
+        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents, source_coverage=source_coverage)
 
         # Processor
         (

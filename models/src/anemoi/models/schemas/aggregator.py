@@ -54,6 +54,10 @@ class GatedFusionAggregatorSchema(BaseModel):
             "0.0 starts every block as an exact identity."
         ),
     )
+    mask_uncovered_nodes: bool = Field(
+        default=False,
+        description="Let each auxiliary source update only the hidden nodes its encoder has edges into.",
+    )
     gradient_checkpointing: bool = False
 
 

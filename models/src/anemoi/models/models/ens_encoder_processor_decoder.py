@@ -256,7 +256,10 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             dataset_latents[dataset_name] = x_latent
 
         # Combine all dataset latents
-        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents)
+        source_coverage = self._get_source_coverage(
+            dataset_latents, batch_ens_size, shard_sizes_hidden, model_comm_group
+        )
+        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents, source_coverage=source_coverage)
 
         x_latent_proc, latent_noise = self.noise_injector(
             x=x_latent,

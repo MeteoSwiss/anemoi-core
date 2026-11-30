@@ -351,7 +351,12 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
             dataset_latents[dataset_name] = x_latent
 
         # Combine all dataset latents in the innermost layer
-        x_latent = self.latent_aggregator(x_hidden_latents[self.hidden_levels[0]], dataset_latents)
+        source_coverage = self._get_source_coverage(
+            dataset_latents, batch_size, shard_sizes_hidden_dict[self.hidden_levels[0]], model_comm_group
+        )
+        x_latent = self.latent_aggregator(
+            x_hidden_latents[self.hidden_levels[0]], dataset_latents, source_coverage=source_coverage
+        )
 
         ## Upscale
         x_encoded_latents_dict = {}

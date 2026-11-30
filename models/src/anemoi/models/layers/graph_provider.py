@@ -207,6 +207,13 @@ class StaticGraphProvider(BaseGraphProvider):
         """Return the edge dimension."""
         return self._edge_dim
 
+    def get_dst_coverage(self, batch_size: int) -> Tensor:
+        """Return a ``(batch_size * dst_size, 1)`` boolean mask of the destination nodes with incoming edges."""
+        dst_size = int(self.edge_inc[1, 0])
+        coverage = torch.zeros(dst_size, 1, dtype=torch.bool, device=self.edge_index_base.device)
+        coverage[self.edge_index_base[1]] = True
+        return coverage.repeat(batch_size, 1)
+
     def _expand_edges(self, edge_index: Adj, edge_inc: Tensor, batch_size: int) -> Adj:
         """Expand edge index.
 

@@ -25,6 +25,9 @@ from anemoi.utils.config import DotDict
 class BaseLatentAggregator(nn.Module, ABC):
     """Combine named dataset latents for the processor."""
 
+    # Whether ``forward`` needs ``source_coverage``
+    requires_source_coverage: bool = False
+
     def __init__(
         self,
         *,
@@ -50,8 +53,17 @@ class BaseLatentAggregator(nn.Module, ABC):
     def hidden_dim(self) -> int:
         """Return the channel dimension of the aggregated latent tensor."""
 
-    def forward(self, hidden_latent: Tensor, latents: Mapping[str, Tensor]) -> Tensor:
-        """Aggregate dataset latents in configured source order."""
+    def forward(
+        self,
+        hidden_latent: Tensor,
+        latents: Mapping[str, Tensor],
+        source_coverage: Mapping[str, Tensor] | None = None,
+    ) -> Tensor:
+        """Aggregate dataset latents in configured source order.
+
+        ``source_coverage`` holds, per source, a ``(nodes, 1)`` boolean mask of the hidden nodes its
+        encoder has edges into. Only used by aggregators with ``requires_source_coverage``.
+        """
         if hidden_latent.shape[-1] != self.input_channels:
             raise ValueError(
                 f"Hidden latent must have {self.input_channels} channels, got {hidden_latent.shape[-1]}.",
@@ -77,12 +89,19 @@ class BaseLatentAggregator(nn.Module, ABC):
                     f"got {latent.shape[:-1]} and {hidden_latent.shape[:-1]}.",
                 )
 
+        kwargs = {}
+        if self.requires_source_coverage:
+            if source_coverage is None:
+                raise ValueError(f"{self.__class__.__name__} requires source_coverage.")
+            kwargs["source_coverage"] = source_coverage
+
         return maybe_checkpoint(
             self._forward,
             self.gradient_checkpointing,
             hidden_latent,
             source_names,
             source_latents,
+            **kwargs,
         )
 
     @abstractmethod
@@ -284,12 +303,18 @@ class GatedLatentFusion(nn.Module):
                 self.to_value[-1].weight.mul_(value_init_scale)
                 self.to_value[-1].bias.zero_()
 
-    def forward(self, latent: Tensor, encoder_output: Tensor) -> Tensor:
-        """Fold ``encoder_output`` (nodes, input_dim) into ``latent`` (nodes, hidden_dim)."""
+    def forward(self, latent: Tensor, encoder_output: Tensor, mask: Tensor | None = None) -> Tensor:
+        """Fold ``encoder_output`` (nodes, input_dim) into ``latent`` (nodes, hidden_dim).
+
+        Where the optional ``mask`` (nodes, 1) is False, ``latent`` is returned unchanged.
+        """
         combined = torch.cat([self.norm_latent(latent), self.norm_input(encoder_output)], dim=-1)
         gate = self.to_gate(combined)
         value = self.to_value(combined)
-        return latent + gate * value
+        update = gate * value
+        if mask is not None:
+            update = update * mask.to(update.dtype)
+        return latent + update
 
 
 class GatedFusionAggregator(BaseLatentAggregator):
@@ -298,6 +323,9 @@ class GatedFusionAggregator(BaseLatentAggregator):
     Auxiliary sources may be absent at call time and may differ in width; the
     output width is the principal source's. The merge order is shuffled in
     training and follows the configured order in eval.
+
+    With ``mask_uncovered_nodes``, an auxiliary source updates only the hidden
+    nodes its encoder has edges into; elsewhere its block is an exact identity.
     """
 
     def __init__(
@@ -307,6 +335,7 @@ class GatedFusionAggregator(BaseLatentAggregator):
         source_channels: Mapping[str, int],
         principal_source: str | None = None,
         value_init_scale: float | None = None,
+        mask_uncovered_nodes: bool = False,
         gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__(
@@ -314,6 +343,7 @@ class GatedFusionAggregator(BaseLatentAggregator):
             source_channels=source_channels,
             gradient_checkpointing=gradient_checkpointing,
         )
+        self.requires_source_coverage = mask_uncovered_nodes
         self.principal_source = principal_source if principal_source is not None else self.source_names[0]
         if self.principal_source not in self.source_channels:
             raise ValueError(
@@ -343,6 +373,7 @@ class GatedFusionAggregator(BaseLatentAggregator):
         hidden_latent: Tensor,
         source_names: Sequence[str],
         source_latents: Sequence[Tensor],
+        source_coverage: Mapping[str, Tensor] | None = None,
     ) -> Tensor:
         latents = dict(zip(source_names, source_latents, strict=True))
         if self.principal_source not in latents:
@@ -358,5 +389,6 @@ class GatedFusionAggregator(BaseLatentAggregator):
             # recompute in backward, so the merge order matches the forward pass.
             remaining = [remaining[i] for i in torch.randperm(len(remaining)).tolist()]
         for name in remaining:
-            x_latent = self.fusion[name](x_latent, latents[name])
+            mask = source_coverage[name] if source_coverage is not None else None
+            x_latent = self.fusion[name](x_latent, latents[name], mask)
         return x_latent

@@ -10,6 +10,7 @@
 
 import logging
 from abc import abstractmethod
+from collections.abc import Iterable
 from typing import Optional
 
 import torch
@@ -187,6 +188,26 @@ class BaseGraphModel(nn.Module):
             input_channels=self.input_dim_latent,
             source_channels=latent_aggregator_channels,
         )
+
+    def _get_source_coverage(
+        self,
+        source_names: Iterable[str],
+        batch_size: int,
+        shard_sizes_hidden: ShardSizes,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> dict[str, Tensor] | None:
+        """Hidden nodes each source's encoder has edges into, sharded like the hidden latent.
+
+        ``None`` if the latent aggregator does not use it.
+        """
+        if not self.latent_aggregator.requires_source_coverage:
+            return None
+        return {
+            name: shard_tensor(
+                self.encoder_graph_provider[name].get_dst_coverage(batch_size), 0, shard_sizes_hidden, model_comm_group
+            )
+            for name in source_names
+        }
 
     def _calculate_shapes_and_indices(self, data_indices: dict) -> None:
         """Compute per-dataset input/output channel counts, dimensions and internal data indices."""
