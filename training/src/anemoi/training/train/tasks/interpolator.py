@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import logging
-from operator import itemgetter
 from typing import TYPE_CHECKING
 
 import torch
@@ -99,12 +98,18 @@ class GraphMultiOutInterpolator(BaseGraphModule):
         x_bound = {}
         y = {}
         for dataset_name, dataset_batch in batch.items():
-            x_bound[dataset_name] = dataset_batch[:, itemgetter(*self.boundary_times)(self.imap)][
+            # index_select instead of indexing with a tuple of times: on torch 2.8 the vectorised
+            # gather kernel behind dataset_batch[:, (i, j)] fails with "CUDA error: invalid
+            # configuration argument" once a time step holds more than ~67M values (e.g. 845k grid
+            # points x 80 variables per GPU). Same values, same shapes for 2+ times.
+            boundary = torch.tensor([self.imap[t] for t in self.boundary_times], device=dataset_batch.device)
+            interp = torch.tensor([self.imap[t] for t in self.interp_times], device=dataset_batch.device)
+            x_bound[dataset_name] = dataset_batch.index_select(1, boundary)[
                 ...,
                 self.data_indices[dataset_name].data.input.full,
             ]  # (bs, time, ens, latlon, nvar)
 
-            y[dataset_name] = dataset_batch[:, itemgetter(*self.interp_times)(self.imap)][
+            y[dataset_name] = dataset_batch.index_select(1, interp)[
                 ...,
                 self.data_indices[dataset_name].data.output.full,
             ]
