@@ -381,6 +381,18 @@ class GraphVariogramScoreLossSchema(GraphScoreLossSchema):
     fair: bool = True
 
 
+class TemporalVariogramScoreLossSchema(EnsembleScoreLossSchema):
+    target_: Literal["anemoi.training.losses.TemporalVariogramScoreLoss"] = Field(..., alias="_target_")
+    p: float = Field(default=0.5, gt=0.0)
+    "Exponent applied to the absolute change between two output steps."
+    fair: bool = True
+    "Use the unbiased ensemble estimator; needs at least two members."
+    lag_weighting: Literal["uniform", "inverse_lag"] = "uniform"
+    "Weight of each pair of steps: equal, or inversely proportional to their lag."
+    max_lag: PositiveInt | None = None
+    "Skip pairs of steps further apart than this; all pairs if unset."
+
+
 class GraphEdgeCRPSLossSchema(GraphScoreLossSchema):
     target_: Literal["anemoi.training.losses.GraphEdgeCRPSLoss"] = Field(..., alias="_target_")
     loss_graph: GraphScoreGraphSchema
@@ -472,6 +484,7 @@ class MultiScaleLossSchema(BaseModel):
         | GraphEnergyScoreLossSchema
         | EnergyScoreLossSchema
         | GraphVariogramScoreLossSchema
+        | TemporalVariogramScoreLossSchema
         | GraphEdgeCRPSLossSchema
         | GraphEdgeEnergyScoreLossSchema
         | BaseLossSchema
@@ -613,6 +626,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.GraphEnergyScoreLoss": "graph_energy_score",
     "anemoi.training.losses.EnergyScoreLoss": "energy_score",
     "anemoi.training.losses.GraphVariogramScoreLoss": "graph_variogram_score",
+    "anemoi.training.losses.TemporalVariogramScoreLoss": "temporal_variogram_score",
     "anemoi.training.losses.GraphEdgeCRPSLoss": "graph_edge_crps",
     "anemoi.training.losses.GraphEdgeEnergyScoreLoss": "graph_edge_energy_score",
     "anemoi.training.losses.FourierCorrelationLoss": "spectral",
@@ -652,6 +666,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
+            | Annotated[TemporalVariogramScoreLossSchema, Tag("temporal_variogram_score")]
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
@@ -712,6 +727,7 @@ LossSchemas = Annotated[
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
     | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
+    | Annotated[TemporalVariogramScoreLossSchema, Tag("temporal_variogram_score")]
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
