@@ -27,6 +27,7 @@ from typing import Literal
 
 import torch
 from torch.distributed.distributed_c10d import ProcessGroup
+from torch.utils.checkpoint import checkpoint
 
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import Squash_mode
@@ -49,6 +50,7 @@ class TemporalVariogramScoreLoss(BaseLoss):
         fair: bool = True,
         lag_weighting: LagWeighting = "uniform",
         max_lag: int | None = None,
+        pair_chunk_size: int | None = None,
         ignore_nans: bool = False,
         **kwargs,  # noqa: ARG002
     ) -> None:
@@ -62,10 +64,14 @@ class TemporalVariogramScoreLoss(BaseLoss):
         if max_lag is not None and max_lag < 1:
             msg = f"max_lag must be at least 1, got {max_lag}."
             raise ValueError(msg)
+        if pair_chunk_size is not None and pair_chunk_size < 1:
+            msg = f"pair_chunk_size must be at least 1, got {pair_chunk_size}."
+            raise ValueError(msg)
         self.p = p
         self.fair = fair
         self.lag_weighting = lag_weighting
         self.max_lag = max_lag
+        self.pair_chunk_size = pair_chunk_size
 
     @property
     def name(self) -> str:
@@ -125,6 +131,28 @@ class TemporalVariogramScoreLoss(BaseLoss):
 
         return (weights.view(1, -1, 1, 1, 1) * pair_score).sum(dim=1, keepdim=True)
 
+    def _chunked_variogram_score(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        i: torch.Tensor,
+        j: torch.Tensor,
+        weights: torch.Tensor,
+        pair_valid: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """The variogram score summed over chunks of pairs; with gradients, each chunk is recomputed in the
+        backward pass instead of stored, so memory scales with the chunk, not with all pairs."""
+        size = self.pair_chunk_size or len(i)
+        score = 0.0
+        for start in range(0, len(i), size):
+            chunk = slice(start, start + size)
+            args = (pred, target, i[chunk], j[chunk], weights[chunk], None if pair_valid is None else pair_valid[:, chunk])
+            if torch.is_grad_enabled() and size < len(i):
+                score = score + checkpoint(self._variogram_score, *args, use_reentrant=False)
+            else:
+                score = score + self._variogram_score(*args)
+        return score
+
     def forward(
         self,
         pred: torch.Tensor,
@@ -166,7 +194,7 @@ class TemporalVariogramScoreLoss(BaseLoss):
                 target = target.masked_fill(~valid, 0.0)
                 pair_valid = valid[:, i] & valid[:, j]
 
-            score = self._variogram_score(pred, target, i, j, weights, pair_valid)
+            score = self._chunked_variogram_score(pred, target, i, j, weights, pair_valid)
 
             # Time scalers are dropped: the score has no time axis left.
             scaler = self.scaler.without_by_dim(TensorDim.TIME)
