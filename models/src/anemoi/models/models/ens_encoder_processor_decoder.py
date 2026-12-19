@@ -20,10 +20,11 @@ from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.data import HeteroData
 
 from anemoi.models.data.batch import Batch
-from anemoi.models.data.sources import BaseTemplate
+from anemoi.models.data.sources import BaseTemplate, Source
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import GraphShardInfo, ShardSizes, get_shard_sizes
+from anemoi.models.layers.utils import _uses_dropout
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource, latlons_to_sincos
 from anemoi.models.utils.config import get_multiple_datasets_config
@@ -41,6 +42,7 @@ class ProcessedLatent:
     edge_dtype: torch.dtype
     fcstep: int
     batch_ens_size: int
+    encoded_once: bool  # the encoders ran on one member: x_skip_dict and x_data_latent_dict hold that member only
     hidden_coordinates: Tensor
     hidden_coordinates_batched: Tensor
     hidden_batch_sizes: tuple[int, ...]
@@ -48,6 +50,19 @@ class ProcessedLatent:
     in_out_sharded: dict[str, bool]
     x_skip_dict: dict[str, Tensor | None]
     x_data_latent_dict: dict[str, Tensor]
+
+
+def first_member(source: Source) -> Source:
+    """The source with its first ensemble member only."""
+    axis = source.layout.axis("ensemble", ndim=source.values.ndim)
+    return source.map_data(lambda values: values.narrow(axis, 0, 1))
+
+
+def repeat_members(rows: Tensor, batch_size: int, ensemble_size: int) -> Tensor:
+    """Repeat the rows ``(batch grid) vars`` of one member for every member: ``(batch ensemble grid) vars``."""
+    return einops.repeat(
+        rows, "(batch grid) vars -> (batch ensemble grid) vars", batch=batch_size, ensemble=ensemble_size
+    )
 
 
 class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
@@ -169,6 +184,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         *,
         fcstep: int = 0,
         model_comm_group: Optional[ProcessGroup] = None,
+        members_identical: bool = False,
         **_kwargs,
     ) -> Batch:
         """Forward pass of the ensemble model.
@@ -186,14 +202,35 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             Forecast step to condition on, clamped to `min(1, fcstep)`.
         model_comm_group : Optional[ProcessGroup], optional
             Model communication group.
+        members_identical : bool, optional
+            The caller guarantees that the members of each sample in ``batch`` are copies. The encoders
+            then run on one member at forecast step 0 (see :meth:`_encodes_once`).
 
         Returns
         -------
         Batch
             Model output, one source per decoded dataset.
         """
-        latent = self._process_latent(batch, fcstep=fcstep, model_comm_group=model_comm_group)
+        latent = self._process_latent(
+            batch, fcstep=fcstep, model_comm_group=model_comm_group, members_identical=members_identical
+        )
         return Batch(self._decode_latent(latent, batch, target_forcings, target_template, model_comm_group))
+
+    def _encodes_once(self, batch: Batch, fcstep: int, members_identical: bool) -> bool:
+        """Whether the encoders run on one member, whose encoding is then repeated for the others.
+
+        This gives the result of encoding every member, because the members only become different with the noise,
+        after the encoders. It needs identical members, which the caller has to state, at forecast step 0: from the
+        next step on, the input holds each member's own forecast. Tabular sources and encoders with dropout always
+        take the normal path.
+        """
+        return (
+            members_identical
+            and fcstep == 0
+            and batch.ensemble_size > 1
+            and not any(source.is_tabular for source in batch.values())
+            and not _uses_dropout(self.encoder)
+        )
 
     def _process_latent(
         self,
@@ -201,6 +238,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         *,
         fcstep: int,
         model_comm_group: Optional[ProcessGroup] = None,
+        members_identical: bool = False,
     ) -> ProcessedLatent:
         """Encode the batch onto the hidden mesh, draw the noise and run the processor."""
         dataset_names = list(batch.keys())
@@ -215,6 +253,10 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             self._assert_valid_sharding(batch_size, ensemble_size, in_out_sharded[dataset_name], model_comm_group)
 
         fcstep = min(1, fcstep)
+        encoded_once = self._encodes_once(batch, fcstep, members_identical)
+        encoder_batch = batch.with_sources({n: first_member(s) for n, s in batch.items()}) if encoded_once else batch
+        encoder_batch_size = batch_size if encoded_once else batch_ens_size
+
         # Process each dataset through its corresponding encoder
         hidden_name = self._get_active_hidden_name(dataset_names)
         dataset_latents = {}
@@ -223,12 +265,12 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
 
         # TODO: revisit this (should not need an explicit move to device here)
         hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
-        hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=batch_ens_size)
-        hidden_batch_sizes = (hidden_coordinates.shape[0],) * batch_ens_size
+        hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=encoder_batch_size)
+        hidden_batch_sizes = (hidden_coordinates.shape[0],) * encoder_batch_size
         x_hidden_latent = latlons_to_sincos(hidden_coordinates)
-        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=batch_ens_size)
+        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=encoder_batch_size)
 
-        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=batch_ens_size)
+        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=encoder_batch_size)
         if hidden_trainable_parameters is not None:
             x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
 
@@ -245,9 +287,9 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                     continue
 
                 source = self._prepare_encoder_source(
-                    batch[dataset_name],
+                    encoder_batch[dataset_name],
                     dataset_name=dataset_name,
-                    batch_size=batch_ens_size,
+                    batch_size=encoder_batch_size,
                     hidden_coordinates=hidden_coordinates,
                     hidden_coordinates_batched=hidden_coordinates_batched,
                     hidden_batch_sizes=hidden_batch_sizes,
@@ -267,13 +309,18 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                     sources,
                     x_hidden_latent=x_hidden_latent,
                     x_data_latent_dict=x_data_latent_dict,
-                    batch_size=batch_ens_size,
+                    batch_size=encoder_batch_size,
                     model_comm_group=model_comm_group,
                     coverage=coverage,
                 )
             )
 
         x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents, coverage=coverage)
+        if encoded_once:
+            x_latent = repeat_members(x_latent, batch_size, ensemble_size)
+            hidden_coordinates_batched = repeat_members(hidden_coordinates_batched, batch_size, ensemble_size)
+            hidden_batch_sizes = hidden_batch_sizes * ensemble_size
+            shard_sizes_hidden = get_shard_sizes(x_latent, 0, model_comm_group)
 
         x_latent_noised, latent_noise = self.noise_injector(
             x=x_latent,
@@ -316,6 +363,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             edge_dtype=x_latent.dtype,
             fcstep=fcstep,
             batch_ens_size=batch_ens_size,
+            encoded_once=encoded_once,
             hidden_coordinates=hidden_coordinates,
             hidden_coordinates_batched=hidden_coordinates_batched,
             hidden_batch_sizes=hidden_batch_sizes,
@@ -339,10 +387,14 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             if dataset_name not in self.target_datasets:
                 continue
 
+            x_data_latent = latent.x_data_latent_dict.get(dataset_name, None)
+            if latent.encoded_once and x_data_latent is not None:
+                x_data_latent = repeat_members(x_data_latent, batch.batch_size, batch.ensemble_size)
+
             target_coords, target_data_latent, shard_sizes_data, data_batch_sizes, data_timedeltas = (
                 self._assemble_target(
                     batch[dataset_name],
-                    latent.x_data_latent_dict.get(dataset_name, None),
+                    x_data_latent,
                     target_forcings.get(dataset_name, None),
                     target_dataset_template,
                     batch_size=latent.batch_ens_size,

@@ -296,6 +296,8 @@ class EnsembleTraining(BaseTrainingModule):
         step_losses, step_metrics, y_preds = [], [], []
 
         x = self.preprocess_inputs(self.task.get_inputs(batch, data_indices=self.data_indices))
+        # With one initial state per sample, the tiled members are copies until the first forecast.
+        one_initial_state = all(source.ensemble_size == 1 for source in x.values())
         x = self._expand_ens_dim(x)
 
         task_steps = self.task.steps("training" if not validation_mode else "validation")
@@ -319,7 +321,13 @@ class EnsembleTraining(BaseTrainingModule):
                 target_template = {
                     name: template for name, template in target_template.items() if name in self.target_dataset_names
                 }
-            y_pred = self(x, target_forcings=target_forcings, target_template=target_template, **task_step_kwargs)
+            y_pred = self(
+                x,
+                target_forcings=target_forcings,
+                target_template=target_template,
+                members_identical=one_initial_state and step_index == 0,
+                **task_step_kwargs,
+            )
 
             loss_next, metrics_next, y_preds_next = maybe_checkpoint(
                 self.compute_loss_metrics,

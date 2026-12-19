@@ -668,6 +668,97 @@ def test_misconfigured_fine_level_is_refused(graph):
         _build(AnemoiEnsModelEncProcDecNested, static_graph, graph[1], _model_config(source="decoded"))
 
 
+@contextmanager
+def _record_encoder_batches(model):
+    """The ``batch_size`` of every call of the global and of the fine encoder."""
+    batch_sizes = []
+    encoders = [
+        module for module in (model.encoder["data"], getattr(model, "fine_encoder", None)) if module is not None
+    ]
+    hooks = [
+        module.register_forward_pre_hook(
+            lambda _, args, kwargs: batch_sizes.append(kwargs["batch_size"]), with_kwargs=True
+        )
+        for module in encoders
+    ]
+    try:
+        yield batch_sizes
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+def _identical_members(x: Batch) -> Batch:
+    return x.map_data(lambda values: values[:, :, :1].repeat(1, 1, ENSEMBLE_SIZE, 1, 1))
+
+
+def _run_with_gradients(model, x: Batch, **kwargs) -> tuple[Batch, dict[str, torch.Tensor], torch.Tensor, list[int]]:
+    """A forward from seed 7 and the gradients of a weighted sum of all outputs; RNG state and encoder batch sizes."""
+    template = {name: source.clone(values=source.values[:, -1:]).template() for name, source in x.items()}
+    model.zero_grad(set_to_none=True)
+    torch.manual_seed(7)
+    with _record_encoder_batches(model) as batch_sizes:
+        y = model(x, x.select(variables=[]), template, **kwargs)
+    rng = torch.get_rng_state()
+    generator = torch.Generator().manual_seed(8)
+    sum(
+        (source.values * torch.randn(source.values.shape, generator=generator)).sum() for source in y.values()
+    ).backward()
+    gradients = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    return y, gradients, rng, batch_sizes
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("model_name", [*SOURCES, "parent"])
+def test_encoding_identical_members_once_changes_no_result(graph, models, model_name, batch_size):
+    """Same forecasts of both datasets, gradients and RNG stream, with the encoders run on one member."""
+    nested, parent = models
+    model = parent if model_name == "parent" else nested[model_name]
+    x = _identical_members(_inputs(graph[0], batch_size=batch_size))
+    runs = []
+    for members_identical in (False, True):
+        torch.manual_seed(7)
+        _step(model, x, fcstep=0)  # the previous sample that latent_shuffled reads
+        runs.append(_run_with_gradients(model, x, members_identical=members_identical))
+    (y, gradients, rng, batch_sizes), (y_once, gradients_once, rng_once, batch_sizes_once) = runs
+
+    assert set(batch_sizes) == {batch_size * ENSEMBLE_SIZE} and set(batch_sizes_once) == {batch_size}
+    assert len(batch_sizes) == len(batch_sizes_once)
+    assert torch.equal(rng, rng_once)
+    for name in y.keys():
+        assert not torch.equal(y[name].values[:, :, 0], y[name].values[:, :, 1])  # the noise differs
+        torch.testing.assert_close(y_once[name].values, y[name].values, rtol=1e-5, atol=1e-5)
+    assert gradients.keys() == gradients_once.keys()
+    largest = max(float(gradient.abs().max()) for gradient in gradients.values())
+    for name, gradient in gradients.items():
+        torch.testing.assert_close(gradients_once[name], gradient, rtol=1e-4, atol=1e-6 * largest)
+
+
+def test_members_are_encoded_once_only_at_the_first_step_and_if_declared_identical(graph, models):
+    """At a later step, or with perturbed initial states, every member is encoded."""
+    model = models[0]["latent"]
+    x = _inputs(graph[0])  # different members
+    for kwargs in ({}, {"fcstep": 1, "members_identical": True}):
+        y, _, _, batch_sizes = _run_with_gradients(model, x, **kwargs)
+        assert set(batch_sizes) == {ENSEMBLE_SIZE}
+    expected = _run_with_gradients(model, x, fcstep=1)[0]
+    for name in y.keys():
+        assert torch.equal(y[name].values, expected[name].values)
+
+
+def test_members_are_encoded_once_with_residual_conditioning(graph):
+    """The residual that conditions the encoder is the one of the encoded member."""
+    config = _model_config()
+    config.condition_on_residual = True
+    torch.manual_seed(0)
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+    x = _identical_members(_inputs(graph[0]))
+    y, y_once = _run_with_gradients(model, x)[0], _run_with_gradients(model, x, members_identical=True)[0]
+    for name in y.keys():
+        torch.testing.assert_close(y_once[name].values, y[name].values, rtol=1e-5, atol=1e-5)
+
+
 def _noise_config(zero_init: bool = False, channels: int = 3) -> DictConfig:
     """The fine level with independent noise; 3 channels, so that they cannot be mistaken for the parent's 4."""
     config = _model_config()

@@ -30,7 +30,12 @@ from anemoi.models.layers.graph_provider import ProjectionGraphProvider, create_
 from anemoi.models.layers.sparse_projector import SparseProjector
 from anemoi.models.layers.utils import _uses_dropout
 from anemoi.models.models.encoder_processor_decoder import EncoderSource, latlons_to_sincos
-from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec, ProcessedLatent
+from anemoi.models.models.ens_encoder_processor_decoder import (
+    AnemoiEnsModelEncProcDec,
+    ProcessedLatent,
+    first_member,
+    repeat_members,
+)
 from anemoi.models.models.target_features import EncodedDataFeature, create_decoding_target_features
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.utils.config import DotDict
@@ -102,6 +107,9 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     weights get no gradient and stay at zero: a fine stream trained single-step ignores the forecast
     step instead of adding an untrained offset from the second step on. Rollout training (step 1)
     gives them a gradient and learns them. The parent's columns are left as built or loaded.
+
+    When the members are still copies (``members_identical`` at forecast step 0, see
+    :meth:`AnemoiEnsModelEncProcDec._encodes_once`), the fine encoder too runs on one member.
     """
 
     # Class-level defaults: a model pickled before the source switch reads the latent.
@@ -376,6 +384,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         *,
         fcstep: int = 0,
         model_comm_group: Optional[ProcessGroup] = None,
+        members_identical: bool = False,
         **kwargs,
     ) -> Batch:
         """Forward pass: the parent's, plus the fine-level output when the regional dataset is predicted.
@@ -391,12 +400,15 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
                 target_template,
                 fcstep=fcstep,
                 model_comm_group=model_comm_group,
+                members_identical=members_identical,
                 **kwargs,
             )
         if model_is_distributed(model_comm_group):
             raise NotImplementedError("The fine level does not support model sharding; use one GPU per model.")
 
-        latent = self._process_latent(batch, fcstep=fcstep, model_comm_group=model_comm_group)
+        latent = self._process_latent(
+            batch, fcstep=fcstep, model_comm_group=model_comm_group, members_identical=members_identical
+        )
         x_out_dict = self._decode_latent(latent, batch, target_forcings, target_template, model_comm_group)
         x_out_dict[name] = self._forward_fine(
             latent,
@@ -423,10 +435,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         """
         name = self.fine_dataset
         batch_size = latent.batch_ens_size
+        encoder_input = first_member(batch[name]) if latent.encoded_once else batch[name]
+        encoder_batch_size = batch.batch_size if latent.encoded_once else batch_size
 
         fine_coordinates = self._hidden_coordinates(self.fine_hidden_name).to(batch.device)
-        x_fine = einops.repeat(latlons_to_sincos(fine_coordinates), "n f -> (repeat n) f", repeat=batch_size)
-        fine_trainable = self._fine_node_trainable(self.fine_hidden_name, batch_size)
+        x_fine = einops.repeat(latlons_to_sincos(fine_coordinates), "n f -> (repeat n) f", repeat=encoder_batch_size)
+        fine_trainable = self._fine_node_trainable(self.fine_hidden_name, encoder_batch_size)
         if fine_trainable is not None:
             x_fine = torch.cat([x_fine, fine_trainable.to(x_fine)], dim=-1)
         shard_sizes_fine = get_shard_sizes(x_fine, 0, model_comm_group)
@@ -434,9 +448,9 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
 
         # Encoder
         data_coords, x_data, _, shard_sizes_data, _, _ = self._assemble_input(
-            batch[name], batch_size=batch_size, model_comm_group=model_comm_group, dataset_name=name
+            encoder_input, batch_size=encoder_batch_size, model_comm_group=model_comm_group, dataset_name=name
         )
-        data_trainable = self._fine_node_trainable(name, batch_size)
+        data_trainable = self._fine_node_trainable(name, encoder_batch_size)
         if data_trainable is not None:
             if shard_sizes_data is not None:
                 data_trainable = shard_tensor(data_trainable, 0, shard_sizes_data, model_comm_group)
@@ -445,13 +459,13 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         x_skip = None
         if name in self.residual:
             x_skip = self.residual[name](
-                batch[name].values,
+                encoder_input.values,
                 grid_shard_sizes=shard_sizes_data,
                 model_comm_group=model_comm_group,
                 n_step_output=self.n_step_output[name],
             )
         edge_attr, edge_index, edge_shard_sizes = self.fine_encoder_graph_provider.get_edges(
-            batch_size=batch_size,
+            batch_size=encoder_batch_size,
             src_coords=data_coords,
             dst_coords=fine_coordinates,
             model_comm_group=model_comm_group,
@@ -469,13 +483,20 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         source = self._condition_source(source, latent.fcstep)
         x_data_latent, x_fine = self.fine_encoder(
             (source.x_data_latent, x_fine),
-            batch_size=batch_size,
+            batch_size=encoder_batch_size,
             shard_info=source.shard_info,
             edge_attr=source.edge_attr,
             edge_index=source.edge_index,
             model_comm_group=model_comm_group,
             keep_x_dst_sharded=True,
         )
+        if latent.encoded_once:
+            if torch.is_autocast_enabled(x_data_latent.device.type):
+                # The decoder embeds it in this precision; repeating it in float32 would take twice the memory.
+                x_data_latent = x_data_latent.to(torch.get_autocast_dtype(x_data_latent.device.type))
+            x_data_latent = repeat_members(x_data_latent, batch.batch_size, batch.ensemble_size)
+            x_fine = repeat_members(x_fine, batch.batch_size, batch.ensemble_size)
+            shard_sizes_fine = get_shard_sizes(x_fine, 0, model_comm_group)
 
         # Coarse to fine: the fine nodes attend to the global state, detached so that the regional
         # loss does not train the global model.

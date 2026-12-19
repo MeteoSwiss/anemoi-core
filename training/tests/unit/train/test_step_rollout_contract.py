@@ -245,3 +245,17 @@ def test_dataset_without_loss_is_decoded_only_for_the_next_step(num_steps: int) 
     module._step(batch, validation_mode=False)
     decoded = [set(kwargs["target_template"]) for kwargs in module.forward_kwargs]
     assert decoded == [{"data", "lam"}] * (num_steps - 1) + [{"lam"}]
+
+
+@pytest.mark.parametrize("initial_states", [1, 2])
+def test_members_are_declared_identical_only_at_the_first_step_of_one_initial_state(initial_states: int) -> None:
+    """Tiled members are copies until the first forecast, and only if the batch holds one initial state per sample."""
+    module = make_module(num_steps=3, module_cls=EnsembleTraining)
+    module.nens_per_device = 2
+    batch = make_batch().map_data(lambda values: values.repeat(1, 1, initial_states, 1, 1))
+    targets = batch.select(time=[1])
+    template = {name: view.template() for name, view in targets.items()}
+    module.task.get_targets = lambda *_a, **_kw: (targets, template, targets)
+    module._step(batch, validation_mode=False)
+    declared = [kwargs["members_identical"] for kwargs in module.forward_kwargs]
+    assert declared == [initial_states == 1, False, False]
