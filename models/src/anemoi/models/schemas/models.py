@@ -424,6 +424,9 @@ class FineLevelSchema(BaseModel):
     "Width of the fine latent."
     noise_edge_weight_attribute: Optional[str] = Field(default=None)
     "Edge attribute weighting the projection of the global noise conditioning onto the fine mesh (uniform if None)."
+    noise_injector: Optional[NoiseConditioningSchema] = Field(default=None)
+    """Independent noise per member and fine node, concatenated to the projected global noise conditioning. Off if None.
+    The condition_shape of the fine processor's LayerNorm is then set to the sum of the two noise_channels_dim."""
     node_trainable_parameters: dict[str, NonNegativeInt] = Field(
         default_factory=dict, examples=[{"lam": 8, "hidden_fine": 8}]
     )

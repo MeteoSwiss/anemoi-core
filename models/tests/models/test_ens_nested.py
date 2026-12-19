@@ -14,6 +14,7 @@ A small global model (``data`` on ``hidden``) with a regional dataset (``lam``) 
 """
 
 import pickle
+from contextlib import contextmanager
 from dataclasses import replace
 
 import numpy as np
@@ -21,14 +22,18 @@ import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
 from pydantic import TypeAdapter, ValidationError
+from torch.utils.checkpoint import checkpoint
 
 from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
+from anemoi.models.distributed.shapes import balanced_shard_sizes
 from anemoi.models.models import AnemoiEnsModelEncProcDec, AnemoiEnsModelEncProcDecNested
 from anemoi.models.schemas.models import ModelSchema, NestedEnsModelSchema
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
+
+from ..distributed._distributed_runner import _run_distributed_test
 
 VARIABLES = {"data": ["a", "b"], "lam": ["c", "d", "e"]}
 LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
@@ -528,7 +533,7 @@ def test_shuffled_source_reads_the_previous_sample(graph, models):
     restored = pickle.loads(pickle.dumps(shuffled))
     assert restored._fine_previous_latent is None and restored.fine_source == "latent_shuffled"
     state = latent.__getstate__()
-    del state["fine_source"], state["fine_source_dataset"]
+    del state["fine_source"], state["fine_source_dataset"], state["fine_noise_injector"]
     old = AnemoiEnsModelEncProcDecNested.__new__(AnemoiEnsModelEncProcDecNested)
     old.__setstate__(state)
     assert old.fine_source == "latent"
@@ -661,3 +666,211 @@ def test_misconfigured_fine_level_is_refused(graph):
     del static_graph["data", "to", "hidden_fine"]
     with pytest.raises(AssertionError, match="no '\\('data', 'to', 'hidden_fine'\\)' edges"):
         _build(AnemoiEnsModelEncProcDecNested, static_graph, graph[1], _model_config(source="decoded"))
+
+
+def _noise_config(zero_init: bool = False, channels: int = 3) -> DictConfig:
+    """The fine level with independent noise; 3 channels, so that they cannot be mistaken for the parent's 4."""
+    config = _model_config()
+    config.fine_level.noise_injector = {**config.noise_injector, "noise_channels_dim": channels}
+    for processor in (config.processor, config.fine_level.processor):
+        processor.layer_kernels.LayerNorm.zero_init = zero_init
+    return config
+
+
+@pytest.fixture(scope="module")
+def noisy(graph) -> AnemoiEnsModelEncProcDecNested:
+    torch.manual_seed(0)
+    return _build(AnemoiEnsModelEncProcDecNested, *graph, _noise_config())
+
+
+@contextmanager
+def _record_noise(model):
+    """The noise before its embedding, per call: (batch ensemble grid, channels), of the parent and the fine mesh."""
+    noise = {"parent": [], "fine": []}
+    modules = {"parent": model.noise_injector.noise_mlp, "fine": model.fine_noise_injector.noise_mlp}
+    hooks = [
+        module.register_forward_pre_hook(lambda _, args, name=name: noise[name].append(args[0].detach().clone()))
+        for name, module in modules.items()
+    ]
+    try:
+        yield noise
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+def test_without_fine_noise_the_model_is_unchanged(graph):
+    """``noise_injector: None`` and a config without the key build the same model; the noise only adds its embedding."""
+    config = _model_config()
+    config.fine_level.noise_injector = None
+    states = []
+    for model_config in (_model_config(), config, _noise_config()):
+        torch.manual_seed(0)
+        states.append(_build(AnemoiEnsModelEncProcDecNested, *graph, model_config).state_dict())
+    absent, off, on = states
+    assert absent.keys() == off.keys() and all(torch.equal(absent[key], off[key]) for key in absent)
+
+    added = on.keys() - off.keys()
+    assert off.keys() <= on.keys() and {key.split(".")[0] for key in added} == {"fine_noise_injector"}
+    wider = {key for key in off if off[key].shape != on[key].shape}
+    assert wider and all(
+        key.startswith("fine_processor.") and key.endswith((".scale.weight", ".bias.weight")) for key in wider
+    ), wider
+    assert all(off[key].shape[1] == 4 and on[key].shape[1] == 4 + 3 for key in wider)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_fine_noise_leaves_the_global_rollout_and_rng_unchanged(graph, models, noisy, inference):
+    parent = models[1]
+    parent.load_state_dict(noisy.state_dict(), strict=False)
+    runs = []
+    for model in (noisy, parent):
+        with torch.inference_mode(inference), torch.autocast("cpu", dtype=torch.bfloat16, enabled=inference):
+            runs.append(_forecast(model, _inputs(graph[0])))
+    (outputs, rng), (parent_outputs, parent_rng) = runs
+    for y, y_parent in zip(outputs, parent_outputs, strict=True):
+        assert torch.equal(y["data"].values, y_parent["data"].values)
+        assert torch.isfinite(y["lam"].values).all()
+    assert torch.equal(rng, parent_rng)
+
+
+def test_fine_noise_is_new_for_every_sample_member_node_step_and_rank(graph, noisy):
+    x = _inputs(graph[0], batch_size=2)
+    num_nodes = graph[0]["hidden_fine"].num_nodes
+    with _record_noise(noisy) as noise:
+        _forecast(noisy, x)
+        _forecast(noisy, x)  # the same seed again
+        torch.manual_seed(8)  # a rank with other members has another seed
+        with torch.no_grad():
+            _step(noisy, x, fcstep=0)
+    draws = noise["fine"]
+    assert all(draw.shape == (2 * ENSEMBLE_SIZE * num_nodes, 3) for draw in draws)
+    assert torch.equal(draws[0], draws[2]) and torch.equal(draws[1], draws[3])
+
+    # No two values are the same, over samples, members, nodes, channels, steps and ranks.
+    values = torch.cat([draws[0], draws[1], draws[4]])
+    assert values.unique().numel() == values.numel()
+    # One field per sample, member, channel, step and rank: standard normal, with the identity as correlation.
+    fields = values.reshape(3 * 2 * ENSEMBLE_SIZE, num_nodes, 3).transpose(1, 2).reshape(-1, num_nodes)
+    assert abs(values.mean()) < 5 / values.numel() ** 0.5
+    assert abs(values.std() - 1) < 5 / (2 * values.numel()) ** 0.5
+    correlation = torch.corrcoef(fields) - torch.eye(len(fields))
+    assert correlation.abs().max() < 5 / num_nodes**0.5
+
+    # Not the parent's numbers either: an unseeded draw would give those of its next step.
+    assert not torch.isin(noise["parent"][1], draws[0]).any()
+
+
+def test_fine_noise_makes_members_differ_at_every_fine_node(graph, noisy):
+    """Two members with the same input and the same global state differ, on every point, only through this noise."""
+    x = _inputs(graph[0])
+    x = Batch(
+        {name: source.clone(values=source.values[:, :, :1].expand_as(source.values)) for name, source in x.items()}
+    )
+    template = {name: source.clone(values=source.values[:, -1:]).template() for name, source in x.items()}
+    with torch.no_grad():
+        latent = noisy._process_latent(x, fcstep=0)
+
+        def same_for_members(rows: torch.Tensor) -> torch.Tensor:
+            return rows.reshape(ENSEMBLE_SIZE, -1, rows.shape[-1])[:1].repeat(ENSEMBLE_SIZE, 1, 1).flatten(0, 1)
+
+        latent = replace(
+            latent, x_latent=same_for_members(latent.x_latent), latent_noise=same_for_members(latent.latent_noise)
+        )
+        injector, differ = noisy.fine_noise_injector, {}
+        for std in (0, 1):
+            injector.noise_std = std
+            try:
+                lam = noisy._forward_fine(latent, x, x.select(variables=[]), template["lam"]).values
+            finally:
+                injector.noise_std = 1
+            differ[std] = (lam[:, :, 0] - lam[:, :, 1]).abs().amax(dim=-1)
+    assert differ[0].max() < 1e-5, differ[0].max()  # rounding
+    assert differ[1].min() > 1e-3, differ[1].min()
+
+
+def test_zero_initialised_conditioning_learns_the_fine_noise(graph):
+    """With zero_init the noise has no effect at first: the layer norm learns at step 1, the embedding from step 2 on."""
+    torch.manual_seed(0)
+    nested = _build(AnemoiEnsModelEncProcDecNested, *graph, _noise_config(zero_init=True))
+    optimizer = torch.optim.SGD(nested.fine_processor.parameters(), lr=0.1)
+    weights = [
+        parameter
+        for name, parameter in nested.fine_processor.named_parameters()
+        if name.endswith((".scale.weight", ".bias.weight"))
+    ]
+    assert len(weights) == 2 * 2 * 2 and not any(weight.any() for weight in weights)  # layers, norms, scale and bias
+    for step in (1, 2):
+        nested.zero_grad(set_to_none=True)
+        (_step(nested, _inputs(graph[0]), fcstep=0)["lam"].values ** 2).mean().backward()
+        assert all(weight.grad[:, 4:].any() for weight in weights), f"step {step}: the fine noise does not condition"
+        for name, parameter in nested.fine_noise_injector.named_parameters():
+            assert parameter.grad.any() == (step == 2), f"step {step}: {name}"
+        optimizer.step()
+
+
+def test_fine_noise_is_the_same_when_checkpointing_recomputes_the_step(graph, noisy):
+    """Checkpointing the whole 2-step rollout, with other draws before the backward, gives the same gradients."""
+    x = _inputs(graph[0])
+
+    def loss():
+        y = _step(noisy, x, fcstep=0)
+        return (_step(noisy, _advance(x, y), fcstep=1)["lam"].values ** 2).mean() + (y["lam"].values ** 2).mean()
+
+    gradients = []
+    with _record_noise(noisy) as noise:
+        for recompute in (False, True):
+            noisy.zero_grad(set_to_none=True)
+            torch.manual_seed(7)
+            value = checkpoint(loss, use_reentrant=False) if recompute else loss()
+            torch.randn(5)
+            value.backward()
+            gradients.append({name: p.grad.clone() for name, p in noisy.named_parameters() if p.grad is not None})
+    noisy.zero_grad(set_to_none=True)
+    steps = [noise["fine"][0], next(draw for draw in noise["fine"] if not torch.equal(draw, noise["fine"][0]))]
+    assert len(noise["fine"]) > 4 and all(any(torch.equal(draw, step) for step in steps) for draw in noise["fine"])
+    assert any(name.startswith("fine_noise_injector.") for name in gradients[0])
+    assert gradients[0].keys() == gradients[1].keys()
+    assert all(torch.equal(gradients[0][name], gradients[1][name]) for name in gradients[0])
+
+
+def _check_sharded_fine_noise(*, rank, world_size, device, group):
+    del device  # the model is on the CPU
+    torch.manual_seed(0)
+    noisy = _build(AnemoiEnsModelEncProcDecNested, *_graph(), _noise_config())
+    num_nodes = 101  # not divisible by the number of ranks
+    kwargs = {"batch_size": 1, "ensemble_size": 1, "grid_size": num_nodes}
+    with torch.no_grad():
+        torch.manual_seed(7)
+        whole = noisy._fine_independent_noise(torch.zeros(num_nodes, 8), grid_shard_sizes=None, **kwargs)
+        torch.manual_seed(7)
+        sizes = balanced_shard_sizes(num_nodes, group)
+        part = noisy._fine_independent_noise(
+            torch.zeros(sizes[rank], 8), grid_shard_sizes=sizes, model_comm_group=group, **kwargs
+        )
+    assert len(sizes) == world_size
+    torch.testing.assert_close(part, whole.split(sizes)[rank])
+
+
+@pytest.mark.distributed
+def test_fine_noise_does_not_depend_on_the_sharding(distributed_backend, distributed_world_size):
+    """Each rank of a model group gets its nodes' part of the noise of the whole mesh."""
+    if distributed_backend != "gloo":
+        pytest.skip("The model of this test is on the CPU.")
+    _run_distributed_test(_check_sharded_fine_noise, backend=distributed_backend, world_size=distributed_world_size)
+
+
+def test_fine_noise_config_is_checked(graph):
+    """The schema takes a NoiseConditioning config only; the model needs a parent that draws noise for it."""
+    schema = TypeAdapter(ModelSchema)
+    config = OmegaConf.to_container(_noise_config())
+    config["output_mask"] = {"datasets": {}}
+    assert schema.validate_python(config).fine_level.noise_injector.noise_channels_dim == 3
+    config["fine_level"]["noise_injector"] = {"_target_": "anemoi.models.layers.ensemble.NoOpNoiseInjector"}
+    with pytest.raises(ValidationError, match="noise_injector"):
+        schema.validate_python(config)
+
+    config = _noise_config()
+    config.noise_injector = {"_target_": "anemoi.models.layers.ensemble.NoOpNoiseInjector"}
+    with pytest.raises(AssertionError, match="needs a global model with NoiseConditioning"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, config)

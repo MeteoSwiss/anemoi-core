@@ -24,6 +24,7 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo, ShardSizes, get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
+from anemoi.models.layers.ensemble import NoiseConditioning
 from anemoi.models.layers.graph import NodeTrainableParameters
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider, create_graph_provider
 from anemoi.models.layers.sparse_projector import SparseProjector
@@ -50,8 +51,14 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     encoded onto a regional hidden mesh (``fine_level.hidden_nodes_name``). That fine latent receives
     the detached global state through a coarse-to-fine mapper, runs through its own processor,
     conditioned on the global noise projected onto the fine mesh, and is decoded onto the regional
-    dataset. Nothing flows back to the global path, and no random numbers are drawn, so the global
-    output and the RNG stream are those of the parent.
+    dataset. Nothing flows back to the global path, and the RNG stream is left as the parent leaves it,
+    so the global output and the RNG stream are those of the parent.
+
+    With ``fine_level.noise_injector`` (a ``NoiseConditioning`` config, off by default), each member also
+    gets its own noise on every fine node, drawn at every step (see :meth:`_fine_independent_noise`). Its
+    embedding is concatenated to the projected global noise, so the model sets the ``condition_shape`` of
+    the fine processor's layer norm to the sum of both widths. Without it, members share all scales finer
+    than the global hidden mesh.
 
     ``fine_level.coarse_to_fine.source`` sets what the coarse-to-fine mapper reads:
 
@@ -290,14 +297,26 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             edge_dim=self.coarse_to_fine_graph_provider.edge_dim,
         )
 
+        self.fine_noise_injector = None
+        processor_kwargs = {}
+        if fine_level.get("noise_injector") is not None:
+            # Its draw is seeded from the RNG state the parent's draw leaves behind, new at every step.
+            assert isinstance(self.noise_injector, NoiseConditioning), (
+                "fine_level.noise_injector needs a global model with NoiseConditioning as noise_injector."
+            )
+            self.fine_noise_injector = instantiate(fine_level.noise_injector, _recursive_=False)
+            condition_shape = self.noise_injector.noise_channels + self.fine_noise_injector.noise_channels
+            processor_kwargs["layer_kernels"] = {"LayerNorm": {"condition_shape": condition_shape}}  # merged
+
         self.fine_processor_graph_provider = graph_provider("processor", fine_level.processor)
         self.fine_processor = instantiate(
             fine_level.processor,
             _recursive_=False,
             edge_dim=self.fine_processor_graph_provider.edge_dim,
+            **processor_kwargs,
         )
 
-        # The global noise conditioning, projected onto the fine mesh: no second draw from the RNG.
+        # The global noise conditioning, projected onto the fine mesh.
         self.fine_noise_projection = ProjectionGraphProvider(
             graph=static_graph,
             edges_name=edge_types["noise"],
@@ -485,6 +504,17 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         noise_kwargs = {}
         if latent.latent_noise is not None:
             noise_kwargs["cond"] = self._fine_noise(latent.latent_noise.detach(), batch_size)
+        # Absent in models pickled before fine_level.noise_injector existed.
+        if getattr(self, "fine_noise_injector", None) is not None:
+            independent_noise = self._fine_independent_noise(
+                x_fine,
+                batch_size=batch.batch_size,
+                ensemble_size=batch.ensemble_size,
+                grid_size=fine_coordinates.shape[0],
+                grid_shard_sizes=shard_sizes_fine,
+                model_comm_group=model_comm_group,
+            )
+            noise_kwargs["cond"] = torch.cat([noise_kwargs["cond"], independent_noise], dim=-1)
         edge_attr, edge_index, edge_shard_sizes = self.fine_processor_graph_provider.get_edges(
             src_coords=fine_coordinates,
             dst_coords=fine_coordinates,
@@ -624,3 +654,22 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         matrix = self.fine_noise_projection.get_edges(device=noise.device)
         noise = self.fine_noise_projector(noise.float(), matrix).to(latent_noise.dtype)
         return einops.rearrange(noise, "batch grid vars -> (batch grid) vars")
+
+    def _fine_independent_noise(self, x_fine: Tensor, **kwargs) -> Tensor:
+        """The embedded noise of the fine mesh: one independent draw per sample, member and fine node.
+
+        The RNG is reseeded for the draw, from its own state, and put back afterwards: the parent's next
+        draw is the one it makes without the fine noise. As a function of the RNG state, the noise is new
+        at every step (the parent has just drawn), differs between ranks that hold different members, is
+        the same on the ranks of a model group, and comes back when activation checkpointing restores the
+        RNG state. Without the reseeding it would be the parent's noise of the next step.
+        """
+        device = x_fine.device
+        generator = torch.cuda.default_generators[device.index] if device.type == "cuda" else torch.default_generator
+        state = generator.get_state()
+        try:
+            seed = torch.randint(2**63 - 1, (1,), generator=generator, device=device)
+            generator.manual_seed(int(seed))
+            return self.fine_noise_injector(x_fine, **kwargs)[1]
+        finally:
+            generator.set_state(state)
