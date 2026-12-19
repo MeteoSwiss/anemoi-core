@@ -141,6 +141,8 @@ class DataLoaderSchema(PydanticBaseModel):
     "If True, the data loader will copy Tensors into device/CUDA pinned memory before returning them."
     persistent_workers: bool = Field(default=False)
     "Keep dataloader workers alive between epochs instead of starting new ones every epoch."
+    keep_last_batch: bool = Field(default=False)
+    "Each worker keeps its last batch until the next one, so that the training process does not free its memory."
     fake_dataloading: bool = Field(default=False)
     "Load one real sample per worker and reuse it for subsequent accesses."
     loading_policy: DataLoadingPolicySchema = Field(default_factory=DataLoadingPolicySchema)

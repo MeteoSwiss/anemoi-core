@@ -33,6 +33,24 @@ from anemoi.utils.dates import frequency_to_string
 LOGGER = logging.getLogger(__name__)
 
 
+class KeepLastBatch:
+    """Collate function that keeps a reference to its last batch, in the dataloader worker.
+
+    A worker hands a batch to the training process in shared memory. The last process to let go of it frees its pages,
+    which for a batch of several GB takes the kernel about a second. In the training process that happens while Python's
+    global lock is held, so the training step waits. With this reference, the worker frees the pages instead.
+    """
+
+    def __init__(self, collate_fn: Callable[[list[dict]], Batch]) -> None:
+        self.collate_fn = collate_fn
+        self.batch: Batch | None = None
+
+    def __call__(self, samples: list[dict]) -> Batch:
+        self.batch = None  # freed before the next batch is built: one batch is kept, never two
+        self.batch = self.collate_fn(samples)
+        return self.batch
+
+
 class AnemoiDatasetsDataModule(pl.LightningDataModule):
     """Anemoi Datasets data module for PyTorch Lightning."""
 
@@ -261,6 +279,10 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
 
             LOGGER.info("Using multiprocessing context '%s' for dataloader workers.", ctx)
 
+        collate_fn = self._make_collate_fn(ds)
+        if num_workers > 0 and self.config.dataloader.get("keep_last_batch", False):
+            collate_fn = KeepLastBatch(collate_fn)
+
         return StatefulDataLoader(
             ds,
             batch_sampler=batch_sampler,
@@ -268,7 +290,7 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
             pin_memory=self.config.dataloader.pin_memory,
             prefetch_factor=self.config.dataloader.prefetch_factor,
             persistent_workers=self.config.dataloader.get("persistent_workers", False),
-            collate_fn=self._make_collate_fn(ds),
+            collate_fn=collate_fn,
             **extra,
         )
 

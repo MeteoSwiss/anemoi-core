@@ -336,6 +336,25 @@ their recommended settings
    Dataloader CPU memory can increase as the active rollout length
    grows. Longer rollouts might require reducing the number of workers.
 
+Keep the last batch of each worker
+----------------------------------
+
+Workers hand their batches to the training process in shared memory
+(``/dev/shm``). The training process frees that memory once it has
+copied a batch. For batches of several GB this takes about a second, in
+which the training step waits. With
+
+.. code:: yaml
+
+   dataloader:
+      keep_last_batch: True
+
+each worker keeps its last batch until it builds the next one, and frees
+it itself. This costs the CPU memory of one more batch per worker, also
+for the workers of the validation dataloader while they are alive (see
+``persistent_workers``). Leave it off when batches are small, or when
+``/dev/shm`` or the CPU memory is nearly full.
+
 Change attention backend
 ========================
 

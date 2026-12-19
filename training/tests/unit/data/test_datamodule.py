@@ -19,6 +19,8 @@ from omegaconf import DictConfig
 from pytest_mock import MockFixture
 from torch.utils.data import Dataset, default_collate
 
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sample import GriddedSample
 from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
 from anemoi.training.tasks import Forecaster, TemporalDownscaler
 from anemoi.training.tasks.base import BaseTask
@@ -177,6 +179,33 @@ def test_persistent_workers_default_to_false_when_config_is_unvalidated() -> Non
     loader = datamodule._get_dataloader(SampleIndexDataset(), "training")
 
     assert loader.persistent_workers is False
+
+
+class GriddedSampleDataset(SampleIndexDataset):
+    """Returns small gridded samples filled with their index."""
+
+    def __getitem__(self, index: int) -> dict[str, GriddedSample]:
+        sample = GriddedSample(
+            values=torch.full((1, 1, 4, 1), float(index)),
+            variables=["a"],
+            coordinates=torch.zeros(4, 2),
+            layout=TensorLayout(time=0, ensemble=1, grid=2, variables=3),
+        )
+        return {"data": sample}
+
+
+@pytest.mark.parametrize("keep_last_batch", [False, True])
+def test_workers_keep_their_last_batch_if_configured(keep_last_batch: bool) -> None:
+    """The setting does not change the batches; each worker then holds the last one it built."""
+    datamodule = _make_datamodule(_fixed_rollout_task(), batch_size=2, num_workers=2)
+    datamodule.config.dataloader.keep_last_batch = keep_last_batch
+
+    loader = datamodule._get_dataloader(GriddedSampleDataset(10), "validation")
+
+    loaded = [batch["data"].values[:, 0, 0, 0, 0].tolist() for batch in loader]
+    assert loaded == [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0], [8.0, 9.0]]
+    batch = loader.collate_fn([loader.dataset[0]])
+    assert (getattr(loader.collate_fn, "batch", None) is batch) == keep_last_batch
 
 
 def test_set_epoch_updates_all_constructed_datasets(mocker: MockFixture) -> None:
