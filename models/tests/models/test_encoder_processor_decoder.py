@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -338,3 +340,26 @@ def test_concat_channels_encoder_joins_datasets_on_the_same_grid() -> None:
     for name in datasets:
         assert out[name].values.shape == (2, N_STEP_OUTPUT, 1, N_LAT * N_LON, len(out[name].variables))
         assert torch.all(torch.isfinite(out[name].values))
+
+
+@pytest.mark.parametrize("skip_members", [1, 2])
+def test_add_residual_has_the_values_and_gradients_of_an_indexed_addition(skip_members: int) -> None:
+    """The residual is added to the prognostic outputs only, and a single-member residual to every member."""
+    output_idx, input_idx = torch.tensor([0, 3]), torch.tensor([4, 1])
+    values, x_skip = torch.randn(1, 1, 2, 20, 5), torch.randn(1, 1, skip_members, 20, 6)
+    weights = torch.randn_like(values)
+    expected_inputs = [t.clone().requires_grad_() for t in (values, x_skip)]
+    inputs = [t.clone().requires_grad_() for t in (values, x_skip)]
+
+    expected = expected_inputs[0].clone()
+    expected[..., output_idx] += expected_inputs[1][..., input_idx]
+    (expected * weights).sum().backward()
+
+    model = SimpleNamespace(_internal_output_idx={"data": output_idx}, _internal_input_idx={"data": input_idx})
+    pred = SimpleNamespace(values=inputs[0], clone=lambda values: values)
+    added = AnemoiModelEncProcDec._add_residual(model, pred, inputs[1], "data")
+    (added * weights).sum().backward()
+
+    assert torch.equal(added, expected)
+    for tensor, expected_tensor in zip(inputs, expected_inputs):
+        assert torch.equal(tensor.grad, expected_tensor.grad)

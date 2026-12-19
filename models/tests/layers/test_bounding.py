@@ -106,6 +106,34 @@ def source(request, input_tensor, statistics):
     return builder(input_tensor, VARIABLES, statistics)
 
 
+@pytest.mark.parametrize(
+    ("bounding", "func"),
+    [
+        (ReluBounding(variables=["var2"]), torch.relu),
+        (LeakyReluBounding(variables=["var2"]), torch.nn.functional.leaky_relu),
+        (SigmoidBounding(variables=["var2"]), torch.sigmoid),
+        (HardtanhBounding(variables=["var2"], min_val=-1.0, max_val=1.0), torch.nn.functional.hardtanh),
+    ],
+)
+def test_bounding_has_the_values_and_gradients_of_an_indexed_assignment(bounding, func, statistics):
+    values = torch.randn(50, len(VARIABLES))
+    weights = torch.randn(50, len(VARIABLES))
+    expected_input, bounded_input = values.clone().requires_grad_(), values.clone().requires_grad_()
+
+    expected = expected_input.clone()
+    expected[..., [1]] = func(expected[..., [1]])
+    (expected * weights).sum().backward()
+
+    source = _make_gridded(values, VARIABLES, statistics)
+    source = source.clone(values=bounded_input.reshape(source.values.shape))
+    bounded = _to_2d(bounding(source))
+    (bounded * weights).sum().backward()
+
+    assert torch.equal(bounded, expected)
+    assert torch.equal(bounded_input.grad, expected_input.grad)
+    assert torch.equal(bounded_input, values)  # the input is not modified
+
+
 def test_relu_bounding(config, source):
     bounding = ReluBounding(variables=config.variables)
     output = _to_2d(bounding(source))

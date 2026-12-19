@@ -712,9 +712,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         assert x_skip.shape[1] == pred.values.shape[1], (
             f"Residual time dimension ({x_skip.shape[1]}) must match output time dimension ({pred.values.shape[1]})."
         )
-        new_data = pred.values.clone()
-        new_data[..., self._internal_output_idx[dataset_name]] += x_skip[..., self._internal_input_idx[dataset_name]]
-        return pred.clone(values=new_data)
+        # index_select and index_add instead of an indexed `+=`, whose backward pass is slower and needs more memory.
+        output_idx = torch.as_tensor(self._internal_output_idx[dataset_name], device=pred.values.device)
+        input_idx = torch.as_tensor(self._internal_input_idx[dataset_name], device=x_skip.device)
+        skip = x_skip.index_select(-1, input_idx).to(pred.values.dtype)
+        skip = skip.expand(*pred.values.shape[:-1], -1)
+        return pred.clone(values=pred.values.index_add(-1, output_idx, skip))
 
     def _assert_valid_sharding(
         self,

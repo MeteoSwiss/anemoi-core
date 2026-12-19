@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -27,6 +28,18 @@ from anemoi.models.preprocessing.normalization import (
 
 if TYPE_CHECKING:
     from anemoi.models.data import Source
+
+
+def _update_variables(
+    data: torch.Tensor, indices: torch.Tensor, func: Callable[[torch.Tensor], torch.Tensor]
+) -> torch.Tensor:
+    """Return a copy of ``data`` with ``func`` applied to the variables ``indices``.
+
+    The values are those of ``data[..., indices] = func(data[..., indices])``, but the backward pass is cheaper: the
+    gradient of an indexed read is added to zeros of the size of ``data`` with sorted indices.
+    """
+    indices = indices.to(data.device)
+    return data.index_copy(-1, indices, func(data.index_select(-1, indices)))
 
 
 class BaseBounding(nn.Module, ABC):
@@ -53,7 +66,7 @@ class BaseBounding(nn.Module, ABC):
 
     @abstractmethod
     def bound(self, data: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
-        """Apply bounding to the specified indices in the data tensor."""
+        """Return a new tensor with the bounding applied to the specified indices; ``data`` is not modified."""
         ...
 
     def forward(self, x: "Source") -> "Source":
@@ -70,7 +83,7 @@ class BaseBounding(nn.Module, ABC):
             A source view with the bounding applied.
         """
         indices = self._get_indices(x.name_to_index).to(x.device)
-        x = x.apply_func(self.bound, indices=indices)
+        x = x.apply_func(self.bound, in_place=True, indices=indices)
         return x
 
 
@@ -78,8 +91,7 @@ class ReluBounding(BaseBounding):
     """Bounding with a ReLU activation / zero clamping."""
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = torch.nn.functional.relu(data[..., indices])
-        return data
+        return _update_variables(data, indices, torch.nn.functional.relu)
 
 
 class SigmoidBounding(BaseBounding):
@@ -101,8 +113,9 @@ class SigmoidBounding(BaseBounding):
         self.max_val = max_val
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = self.min_val + (self.max_val - self.min_val) * torch.sigmoid(data[..., indices])
-        return data
+        return _update_variables(
+            data, indices, lambda x: self.min_val + (self.max_val - self.min_val) * torch.sigmoid(x)
+        )
 
 
 class SoftmaxBounding(BaseBounding):
@@ -135,16 +148,14 @@ class SoftmaxBounding(BaseBounding):
         return super()._get_indices(name_to_index)
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = torch.softmax(data[..., indices].float(), dim=-1).to(data.dtype)
-        return data
+        return _update_variables(data, indices, lambda x: torch.softmax(x.float(), dim=-1).to(x.dtype))
 
 
 class LeakyReluBounding(BaseBounding):
     """Bounding with a Leaky ReLU activation / zero clamping."""
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = torch.nn.functional.leaky_relu(data[..., indices])
-        return data
+        return _update_variables(data, indices, torch.nn.functional.leaky_relu)
 
 
 class BaseNormalizedBounding(BaseBounding):
@@ -225,13 +236,12 @@ class NormalizedReluBounding(BaseNormalizedBounding):
     """Bounding with a ReLU activation and customizable normalized thresholds."""
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, norm_min_val: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = torch.nn.functional.relu(data[..., indices] - norm_min_val) + norm_min_val
-        return data
+        return _update_variables(data, indices, lambda x: torch.nn.functional.relu(x - norm_min_val) + norm_min_val)
 
     def forward(self, x: "Source") -> "Source":
         data_index = self._get_indices(x.name_to_index)
         norm_min_val = self._compute_norm_min_val(x.name_to_index, x.statistics).to(x.device)
-        x = x.apply_func(self.bound, indices=data_index, norm_min_val=norm_min_val)
+        x = x.apply_func(self.bound, in_place=True, indices=data_index, norm_min_val=norm_min_val)
         return x
 
 
@@ -239,8 +249,9 @@ class NormalizedLeakyReluBounding(NormalizedReluBounding):
     """Bounding with a Leaky ReLU activation and customizable normalized thresholds."""
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, norm_min_val: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = torch.nn.functional.leaky_relu(data[..., indices] - norm_min_val) + norm_min_val
-        return data
+        return _update_variables(
+            data, indices, lambda x: torch.nn.functional.leaky_relu(x - norm_min_val) + norm_min_val
+        )
 
 
 class ForcingMaskBounding(BaseNormalizedBounding):
@@ -275,13 +286,16 @@ class ForcingMaskBounding(BaseNormalizedBounding):
             )
         indices = self._get_indices(x.name_to_index).to(x.device)
         fill = self._compute_norm_min_val(x.name_to_index, x.statistics).to(x.device)
-        return x.apply_func(self.bound, indices=indices, norm_min_val=fill, condition=self.mask(target_forcings))
+        return x.apply_func(
+            self.bound, in_place=True, indices=indices, norm_min_val=fill, condition=self.mask(target_forcings)
+        )
 
     def bound(
         self, data: torch.Tensor, indices: torch.Tensor, norm_min_val: torch.Tensor, condition: torch.Tensor, **_kwargs
     ) -> torch.Tensor:
-        data[..., indices] = torch.where(condition.unsqueeze(-1), norm_min_val.to(data.dtype), data[..., indices])
-        return data
+        return _update_variables(
+            data, indices, lambda x: torch.where(condition.unsqueeze(-1), norm_min_val.to(x.dtype), x)
+        )
 
 
 class HardtanhBounding(BaseBounding):
@@ -303,18 +317,16 @@ class HardtanhBounding(BaseBounding):
         self.max_val = max_val
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = torch.nn.functional.hardtanh(
-            data[..., indices], min_val=self.min_val, max_val=self.max_val
+        return _update_variables(
+            data, indices, lambda x: torch.nn.functional.hardtanh(x, min_val=self.min_val, max_val=self.max_val)
         )
-        return data
 
 
 class LeakyHardtanhBounding(HardtanhBounding):
     """Bounding with a Leaky HardTanh activation."""
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
-        data[..., indices] = leaky_hardtanh(data[..., indices], min_val=self.min_val, max_val=self.max_val)
-        return data
+        return _update_variables(data, indices, lambda x: leaky_hardtanh(x, min_val=self.min_val, max_val=self.max_val))
 
 
 class NormalizedHardtanhBounding(BaseNormalizedBounding):
@@ -368,15 +380,16 @@ class NormalizedHardtanhBounding(BaseNormalizedBounding):
         **_kwargs,
     ) -> torch.Tensor:
         # functional.hardtanh accepts only scalar limits, so per-variable limits use clamp.
-        data[..., indices] = torch.clamp(data[..., indices], min=norm_min_val, max=norm_max_val)
-        return data
+        return _update_variables(data, indices, lambda x: torch.clamp(x, min=norm_min_val, max=norm_max_val))
 
     def forward(self, x: "Source") -> "Source":
         data_index = self._get_indices(x.name_to_index)
         statistics = self._statistics_for_thresholds(x.name_to_index, x.statistics)
         norm_min_val = self._normalize_limits(self.min_val, x.name_to_index, statistics).to(x.device)
         norm_max_val = self._normalize_limits(self.max_val, x.name_to_index, statistics).to(x.device)
-        return x.apply_func(self.bound, indices=data_index, norm_min_val=norm_min_val, norm_max_val=norm_max_val)
+        return x.apply_func(
+            self.bound, in_place=True, indices=data_index, norm_min_val=norm_min_val, norm_max_val=norm_max_val
+        )
 
 
 class NormalizedLeakyHardtanhBounding(NormalizedHardtanhBounding):
@@ -390,8 +403,7 @@ class NormalizedLeakyHardtanhBounding(NormalizedHardtanhBounding):
         norm_max_val: torch.Tensor,
         **_kwargs,
     ) -> torch.Tensor:
-        data[..., indices] = leaky_hardtanh(data[..., indices], min_val=norm_min_val, max_val=norm_max_val)
-        return data
+        return _update_variables(data, indices, lambda x: leaky_hardtanh(x, min_val=norm_min_val, max_val=norm_max_val))
 
 
 class FractionBounding(BaseBounding):
@@ -418,12 +430,12 @@ class FractionBounding(BaseBounding):
     def bound(
         self, data: torch.Tensor, indices: torch.Tensor, name_to_index: dict[str, int], **_kwargs
     ) -> torch.Tensor:
-        total_index = torch.tensor([name_to_index[self.total_var]], dtype=torch.long)
-        data[..., indices] = torch.nn.functional.hardtanh(
-            data[..., indices], min_val=self.min_val, max_val=self.max_val
+        total_index = torch.tensor([name_to_index[self.total_var]], dtype=torch.long, device=data.device)
+        data = _update_variables(
+            data, indices, lambda x: torch.nn.functional.hardtanh(x, min_val=self.min_val, max_val=self.max_val)
         )
-        data[..., indices] *= data[..., total_index]
-        return data
+        total = data.index_select(-1, total_index)
+        return _update_variables(data, indices, lambda x: x * total)
 
 
 class LeakyFractionBounding(FractionBounding):
@@ -432,10 +444,10 @@ class LeakyFractionBounding(FractionBounding):
     def bound(
         self, data: torch.Tensor, indices: torch.Tensor, name_to_index: dict[str, int], **_kwargs
     ) -> torch.Tensor:
-        total_index = torch.tensor([name_to_index[self.total_var]], dtype=torch.long)
-        data[..., indices] = leaky_hardtanh(data[..., indices], min_val=self.min_val, max_val=self.max_val)
-        data[..., indices] *= data[..., total_index]
-        return data
+        total_index = torch.tensor([name_to_index[self.total_var]], dtype=torch.long, device=data.device)
+        data = _update_variables(data, indices, lambda x: leaky_hardtanh(x, min_val=self.min_val, max_val=self.max_val))
+        total = data.index_select(-1, total_index)
+        return _update_variables(data, indices, lambda x: x * total)
 
 
 def apply_boundings(boundings: nn.Module, x: "Source", target_forcings: "Source | None" = None) -> "Source":
