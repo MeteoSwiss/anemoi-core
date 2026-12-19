@@ -276,6 +276,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
                 src_size=static_graph[src].num_nodes,
                 dst_size=static_graph[dst].num_nodes,
                 trainable_size=mapper_config.get("trainable_size", 0),
+                attention_weight_attribute=mapper_config.get("attention_weight_attribute"),
             )
 
         self.fine_encoder_graph_provider = graph_provider("encoder", fine_level.encoder)

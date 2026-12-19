@@ -965,3 +965,30 @@ def test_fine_noise_config_is_checked(graph):
     config.noise_injector = {"_target_": "anemoi.models.layers.ensemble.NoOpNoiseInjector"}
     with pytest.raises(AssertionError, match="needs a global model with NoiseConditioning"):
         _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+
+
+def test_weighted_coarse_to_fine_attention(graph, models):
+    """``coarse_to_fine.attention_weight_attribute`` weights the link to the global state; nothing else changes."""
+    nested = models[0]["latent"]
+    trainable = nested.coarse_to_fine_graph_provider.trainable.trainable
+    size = 0 if trainable is None else trainable.shape[1]
+    weighted_graph = graph[0].clone()
+    edges = weighted_graph["hidden", "to", "hidden_fine"]
+    x = _inputs(graph[0])
+
+    def forecast(weight: torch.Tensor) -> Batch:
+        edges.weight = weight
+        config = _model_config(trainable=size)
+        config.fine_level.coarse_to_fine.attention_weight_attribute = "weight"
+        model = _build(AnemoiEnsModelEncProcDecNested, weighted_graph, graph[1], config)
+        model.load_state_dict(nested.state_dict())  # the weights are no parameters
+        return _forecast(model, x)[0][1]
+
+    generator = torch.Generator().manual_seed(5)
+    plain = _forecast(nested, x)[0][1]
+    equal = forecast(torch.ones(edges.edge_index.shape[1], 1))
+    weighted = forecast(torch.rand(edges.edge_index.shape[1], 1, generator=generator))
+    assert torch.equal(equal["data"].values, plain["data"].values)
+    assert torch.equal(weighted["data"].values, plain["data"].values)
+    torch.testing.assert_close(equal["lam"].values, plain["lam"].values)
+    assert not torch.allclose(weighted["lam"].values, plain["lam"].values, atol=1e-4)

@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import logging
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -101,6 +102,7 @@ def _gt_fwd(
     V_ptr,  # [N_src, H, C]
     E_ptr,  # [M, H, C]
     M_ptr,  # [M, H]
+    LOGW_ptr,  # [M] log weight of each edge, only read if WEIGHTED
     ROW_ptr,  # [M]
     COLPTR_ptr,  # [N_dst+1]
     OUT_ptr,  # [N_dst, H, C]
@@ -108,6 +110,7 @@ def _gt_fwd(
     H: tl.constexpr,
     C: tl.constexpr,
     out_dtype: tl.constexpr,
+    WEIGHTED: tl.constexpr,
 ):
     # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
     pid = tl.program_id(0).to(tl.int64)
@@ -160,6 +163,8 @@ def _gt_fwd(
         v_e = v + e
 
         qk = tl.sum(q * k_e, axis=-1) * qk_scale  # Shape: [H]
+        if WEIGHTED:
+            qk = qk + tl.load(LOGW_ptr + e_idx)
 
         m_ij = tl.maximum(m_i, qk)  # new running max
         alpha_ij = tl.exp(qk - m_ij)  # attention weight for current edge
@@ -202,6 +207,7 @@ def _gt_bwd_dst_pass(
     K_ptr,
     V_ptr,
     E_ptr,
+    LOGW_ptr,  # [M], only read if WEIGHTED
     OUT_ptr,  # saved forward outputs o_i
     M_ptr,  # saved m_i + ln l_i
     ROW_ptr,  # [M] (edge -> src)
@@ -213,6 +219,7 @@ def _gt_bwd_dst_pass(
     H: tl.constexpr,
     C: tl.constexpr,
     out_dtype: tl.constexpr,
+    WEIGHTED: tl.constexpr,
 ):
     # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
     dst_idx = tl.program_id(0).to(tl.int64)
@@ -262,6 +269,8 @@ def _gt_bwd_dst_pass(
         # score and alpha using saved M
         m_j = tl.load(M_ptr + dst_idx * H + tl.arange(0, H_pad), mask=H_mask).to(tl.float32)
         s_ij = tl.sum(q * ke, axis=-1) * qk_scale
+        if WEIGHTED:
+            s_ij = s_ij + tl.load(LOGW_ptr + e_idx)
         alpha_ij = tl.exp(s_ij - m_j)
 
         v = tl.load(V_ptr + src_off, mask=H_C_mask).to(tl.float32).reshape((H_pad, C_pad))
@@ -293,6 +302,7 @@ def _gt_bwd_src_pass(
     K_ptr,
     V_ptr,
     E_ptr,
+    LOGW_ptr,  # [M], only read if WEIGHTED
     ROWPTR_ptr,  # [N_src+1]
     EDGE_IDS_ptr,  # [M] edge id list grouped by src
     EDGE_DST_ptr,  # [M] dst node for each edge
@@ -306,6 +316,7 @@ def _gt_bwd_src_pass(
     H: tl.constexpr,
     C: tl.constexpr,
     out_dtype: tl.constexpr,
+    WEIGHTED: tl.constexpr,
 ):
     # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
     src_idx = tl.program_id(0).to(tl.int64)
@@ -358,6 +369,8 @@ def _gt_bwd_src_pass(
 
         # some recomputations from dst-pass
         s_ij = tl.sum(q * ke, axis=-1) * qk_scale
+        if WEIGHTED:
+            s_ij = s_ij + tl.load(LOGW_ptr + e_idx)
         alpha_ij = tl.exp(s_ij - m_j)
         dalpha = tl.sum(d_out * ve, axis=-1)
         dS = alpha_ij * (dalpha - Dj)
@@ -417,8 +430,12 @@ def graph_transformer_attention(
     rowptr: Tensor,
     edge_ids: Tensor,
     edge_dst: Tensor,
+    log_weight: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Opaque custom op wrapping the Triton GraphTransformer attention.
+
+    ``log_weight``, shape ``[M]`` and float32, is added to the attention scores of each edge before the softmax. It is
+    a constant: no gradient is computed for it.
 
     Returns
     -------
@@ -436,7 +453,10 @@ def graph_transformer_attention(
     out_saved = torch.empty((N_dst, H, C), device=q.device, dtype=torch.float32)
     m = torch.empty((N_dst, H), device=q.device, dtype=torch.float32)
 
-    _gt_fwd[(N_dst,)](q, k, v, e, m, row, colptr, out_saved, N_dst, H, C, tl.float32)
+    weighted = log_weight is not None
+    logw = log_weight.contiguous() if weighted else m  # a pointer the kernel does not read
+
+    _gt_fwd[(N_dst,)](q, k, v, e, m, logw, row, colptr, out_saved, N_dst, H, C, tl.float32, weighted)
 
     out = out_saved.to(q.dtype)
     # Custom-op outputs must not alias one another; ``.to`` returns ``self`` when
@@ -458,6 +478,7 @@ def _graph_transformer_attention_fake(
     rowptr: Tensor,
     edge_ids: Tensor,
     edge_dst: Tensor,
+    log_weight: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     N_dst, H, C = q.shape
     out = torch.empty((N_dst, H, C), device=q.device, dtype=q.dtype)
@@ -481,6 +502,7 @@ def graph_transformer_attention_backward(
     rowptr: Tensor,
     edge_ids: Tensor,
     edge_dst: Tensor,
+    log_weight: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Opaque custom op wrapping the Triton GraphTransformer backward kernels.
 
@@ -510,11 +532,18 @@ def graph_transformer_attention_backward(
     dE = torch.empty_like(e)
     D = torch.empty((N_dst, H), device=q.device, dtype=torch.float32)
 
+    weighted = log_weight is not None
+    logw = log_weight if weighted else m  # a pointer the kernels do not read
+
     # Pass A: destination nodes (computes D and dQ)
-    _gt_bwd_dst_pass[(N_dst,)](q, k, v, e, out_saved, m, row, colptr, d_out, dQ, D, N_dst, H, C, grad_dtype)
+    _gt_bwd_dst_pass[(N_dst,)](
+        q, k, v, e, logw, out_saved, m, row, colptr, d_out, dQ, D, N_dst, H, C, grad_dtype, weighted
+    )
 
     # Pass B: source nodes (accumulate dK, dV, dE)
-    _gt_bwd_src_pass[(N_src,)](q, k, v, e, rowptr, edge_ids, edge_dst, D, m, d_out, dK, dV, dE, N_src, H, C, grad_dtype)
+    _gt_bwd_src_pass[(N_src,)](
+        q, k, v, e, logw, rowptr, edge_ids, edge_dst, D, m, d_out, dK, dV, dE, N_src, H, C, grad_dtype, weighted
+    )
 
     return dQ, dK, dV, dE
 
@@ -533,6 +562,7 @@ def _graph_transformer_attention_backward_fake(
     rowptr: Tensor,
     edge_ids: Tensor,
     edge_dst: Tensor,
+    log_weight: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     return (
         torch.empty_like(q),
@@ -545,18 +575,18 @@ def _graph_transformer_attention_backward_fake(
 def _graph_transformer_attention_backward(ctx, d_out, _d_out_saved, _d_m):
     # Only the gradient w.r.t. the user-facing ``out`` is used; ``out_saved`` and
     # ``m`` are internal saved tensors that are not consumed downstream.
-    q, k, v, e, out_saved, m, row, colptr, rowptr, edge_ids, edge_dst = ctx.saved_tensors
+    q, k, v, e, out_saved, m, row, colptr, rowptr, edge_ids, edge_dst, log_weight = ctx.saved_tensors
 
     dQ, dK, dV, dE = graph_transformer_attention_backward(
-        d_out, q, k, v, e, out_saved, m, row, colptr, rowptr, edge_ids, edge_dst
+        d_out, q, k, v, e, out_saved, m, row, colptr, rowptr, edge_ids, edge_dst, log_weight
     )
 
-    # Gradients for (q, k, v, e, row, colptr, rowptr, edge_ids, edge_dst).
-    return dQ, dK, dV, dE, None, None, None, None, None
+    # Gradients for (q, k, v, e, row, colptr, rowptr, edge_ids, edge_dst, log_weight).
+    return dQ, dK, dV, dE, None, None, None, None, None, None
 
 
 def _graph_transformer_attention_setup_context(ctx, inputs, output):
-    q, k, v, e, row, colptr, rowptr, edge_ids, edge_dst = inputs
+    q, k, v, e, row, colptr, rowptr, edge_ids, edge_dst, log_weight = inputs
     _out, out_saved, m = output
 
     # The forward op makes contiguous copies internally, but those are not the tensors
@@ -566,7 +596,10 @@ def _graph_transformer_attention_setup_context(ctx, inputs, output):
     q, k, v, e = (x.contiguous() for x in (q, k, v, e))
     row, colptr, rowptr, edge_ids, edge_dst = (x.contiguous() for x in (row, colptr, rowptr, edge_ids, edge_dst))
 
-    ctx.save_for_backward(q, k, v, e, out_saved, m, row, colptr, rowptr, edge_ids, edge_dst)
+    if log_weight is not None:
+        log_weight = log_weight.contiguous()
+
+    ctx.save_for_backward(q, k, v, e, out_saved, m, row, colptr, rowptr, edge_ids, edge_dst, log_weight)
 
 
 graph_transformer_attention.register_autograd(
@@ -587,9 +620,12 @@ def graph_transformer_attention_conv(
     edges: Tensor,
     csc: tuple[Tensor, Tensor],
     reverse: tuple[Tensor, Tensor, Tensor],
+    edge_log_weight: Optional[Tensor] = None,
 ) -> Tensor:
     """torch.compile-friendly GraphTransformer attention."""
     row, colptr = csc
     rowptr, edge_ids, edge_dst = reverse
-    out, _out_saved, _m = graph_transformer_attention(query, key, value, edges, row, colptr, rowptr, edge_ids, edge_dst)
+    out, _out_saved, _m = graph_transformer_attention(
+        query, key, value, edges, row, colptr, rowptr, edge_ids, edge_dst, edge_log_weight
+    )
     return out

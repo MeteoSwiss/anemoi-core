@@ -200,7 +200,8 @@ def test_graph_transformer_vs_reference_backward(n_src: int, n_dst: int, h: int,
         (4, 10, 6, 6),
     ],
 )
-def test_graph_transformer_attention_opcheck(n_src: int, n_dst: int, h: int, d: int):
+@pytest.mark.parametrize("weighted", [False, True])
+def test_graph_transformer_attention_opcheck(n_src: int, n_dst: int, h: int, d: int, weighted: bool):
     """Check the ``graph_transformer_attention`` custom op is registered correctly.
 
     ``torch.library.opcheck`` validates the schema, fake/meta implementation and
@@ -218,8 +219,45 @@ def test_graph_transformer_attention_opcheck(n_src: int, n_dst: int, h: int, d: 
 
     torch.library.opcheck(
         graph_transformer_attention,
-        (query, key, value, edge_attr_csc, row, colptr, rowptr, edge_ids, edge_dst),
+        (query, key, value, edge_attr_csc, row, colptr, rowptr, edge_ids, edge_dst, *([-torch.rand(m)] * weighted)),
     )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("n_src,n_dst,h,d", [(4, 10, 2, 4), (12, 10, 6, 6)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_weighted_attention_vs_reference(n_src: int, n_dst: int, h: int, d: int, dtype: torch.dtype):
+    """With a log weight per edge, zero weights included, Triton GT matches the reference, also compiled."""
+    edge_index, m = build_bipartite_graph(n_src, n_dst)
+    csc, perm, reverse = edge_index_to_csc(edge_index, num_nodes=(n_src, n_dst), reverse=True)
+    weight = torch.rand(m)
+    weight[::3] = 0.0
+    log_weight = weight.clamp(min=torch.finfo(torch.float32).tiny).log()
+    inputs = [
+        torch.randn(s, dtype=dtype, requires_grad=True)
+        for s in ((n_dst, h, d), (n_src, h, d), (n_src, h, d), (m, h, d))
+    ]
+    d_out = torch.randn((n_dst, h, d), dtype=dtype)
+
+    def triton_gt(q, k, v, e):
+        return graph_transformer_attention_conv(q, k, v, e[perm], csc, reverse, log_weight[perm])
+
+    def reference(q, k, v, e):
+        return GraphTransformerConv(out_channels=d)(
+            *(x.float() for x in (q, k, v, e)), edge_index, (n_src, n_dst), log_weight
+        )
+
+    out_ref = reference(*inputs)
+    grads_ref = torch.autograd.grad(out_ref, inputs, d_out.float())
+    tolerance = 1e-4 if dtype == torch.float32 else 3e-2
+    for function in (triton_gt, torch.compile(triton_gt)):
+        out = function(*inputs)
+        torch.testing.assert_close(out.float(), out_ref, atol=tolerance, rtol=tolerance)
+        grads = torch.autograd.grad(out, inputs, d_out)
+        for grad, grad_ref in zip(grads, grads_ref, strict=True):
+            torch.testing.assert_close(grad.float(), grad_ref.float(), atol=tolerance, rtol=tolerance)
+    unweighted = graph_transformer_attention_conv(*inputs[:3], inputs[3][perm], csc, reverse)
+    assert not torch.allclose(unweighted.float(), out_ref, atol=1e-2)
 
 
 def _reference_for_destination(q, k, v, e, row, colptr, d_out, dst):

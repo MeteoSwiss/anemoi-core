@@ -70,6 +70,8 @@ class GraphTransformerDecoderSchema(TransformerModelComponent):
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
+    attention_weight_attribute: Optional[str] = Field(default=None)
+    "Edge attribute with a fixed, non-negative weight per edge that multiplies the attention. Default to None: no weights."
     qk_norm: bool = Field(example=False)
     "Normalize the query and key vectors. Default to False."
     initialise_data_extractor_zero: bool = Field(example=False)

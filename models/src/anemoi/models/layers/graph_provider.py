@@ -42,6 +42,7 @@ def create_graph_provider(
     src_size: Optional[int] = None,
     dst_size: Optional[int] = None,
     trainable_size: int = 0,
+    attention_weight_attribute: Optional[str] = None,
 ) -> "BaseGraphProvider":
     """Factory function to create appropriate graph provider.
 
@@ -65,6 +66,9 @@ def create_graph_provider(
         Destination grid size (for static mode).
     trainable_size : int, optional
         Trainable tensor size, by default 0.
+    attention_weight_attribute : str, optional
+        Edge attribute that the layer uses as attention weight (for static mode). It becomes the first column of the
+        edge attributes, before ``edge_attribute_names``. By default None.
 
     Returns
     -------
@@ -72,6 +76,8 @@ def create_graph_provider(
         Appropriate graph provider instance.
     """
     if (graph == {} or graph is None) and edge_builders is not None:
+        if attention_weight_attribute is not None:
+            raise NotImplementedError("attention_weight_attribute needs a static graph.")
         if trainable_size > 0:
             LOGGER.warning(
                 "DynamicGraphProvider does not support trainable edge parameters but trainable_size=%d was provided.",
@@ -82,6 +88,14 @@ def create_graph_provider(
             edge_attributes_configs=attributes,
         )
     elif graph:
+        if attention_weight_attribute is not None:
+            weight = graph[attention_weight_attribute]
+            if weight.shape != (graph.edge_index.shape[1], 1) or not bool(((weight >= 0) & weight.isfinite()).all()):
+                raise ValueError(
+                    f"Edge attribute '{attention_weight_attribute}' cannot weight the attention: it needs one finite, "
+                    "non-negative value per edge."
+                )
+            edge_attribute_names = [attention_weight_attribute, *(edge_attribute_names or [])]
         return StaticGraphProvider(
             graph=graph,
             edge_attributes=edge_attribute_names,

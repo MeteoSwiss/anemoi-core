@@ -536,6 +536,7 @@ class GraphTransformerProcessor(BaseProcessor):
         shard_strategy: str = "edges",
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
+        attention_weight_attribute: Optional[str] = None,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerProcessor.
@@ -574,6 +575,11 @@ class GraphTransformerProcessor(BaseProcessor):
             Backend to use for graph transformer conv, options are "triton" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
+        attention_weight_attribute: str, optional
+            Edge attribute holding a fixed, non-negative weight w per edge: the attention is then
+            softmax(q.k / sqrt(d) + log w). With weights that go to zero at the edge of the neighbourhood, the
+            output is continuous in space. The graph provider puts the weight in the first column of edge_attr, and
+            edge_dim counts it. By default None, no weights.
         """
         super().__init__(
             num_channels=num_channels,
@@ -608,6 +614,7 @@ class GraphTransformerProcessor(BaseProcessor):
             graph_attention_backend=graph_attention_backend,
             edge_dim=edge_dim,
             edge_pre_mlp=edge_pre_mlp,
+            weighted_attention=attention_weight_attribute is not None,
         )
 
         self.offload_layers(cpu_offload)

@@ -19,7 +19,13 @@ from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.typing import Adj, OptPairTensor, Size
 
-from anemoi.models.distributed.graph import all_to_all_transpose, halo_exchange, shard_tensor, sync_tensor
+from anemoi.models.distributed.graph import (
+    all_to_all_transpose,
+    gather_tensor,
+    halo_exchange,
+    shard_tensor,
+    sync_tensor,
+)
 from anemoi.models.distributed.halo import HaloInfo
 from anemoi.models.distributed.khop_edges import sort_edges_1hop_chunks
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo, ShardSizes, get_shard_sizes
@@ -509,6 +515,8 @@ class GraphConvMapperBlock(GraphConvBaseBlock):
 class GraphTransformerBaseBlock(BaseBlock, ABC):
     """Message passing block with MLPs for node embeddings."""
 
+    weighted_attention = False  # for models pickled before the option existed
+
     def __init__(
         self,
         *,
@@ -525,6 +533,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         attn_channels: Optional[int] = None,
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
+        weighted_attention: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBlock.
@@ -555,10 +564,17 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             Backend to use for graph transformer conv, options are "triton" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
+        weighted_attention: bool, by default False
+            The first column of edge_attr is a fixed, non-negative weight w of the edge, not a feature: the
+            attention is softmax(q.k / sqrt(d) + log w). An edge whose weight goes to zero leaves smoothly.
         """
         super().__init__(**kwargs)
 
         self.update_src_nodes = update_src_nodes
+
+        self.weighted_attention = weighted_attention
+        if weighted_attention:
+            edge_dim = edge_dim - 1  # the weight is not a feature
 
         self.attn_channels = out_channels if attn_channels is None else attn_channels
         if self.attn_channels <= 0:
@@ -663,6 +679,17 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
         return query, key, value, edges
 
+    def split_edge_weight(self, edge_attr: Tensor) -> tuple[Tensor, Optional[Tensor]]:
+        """The edge features, and with ``weighted_attention`` the log of the edge weights (float32, one per edge).
+
+        A weight of zero is replaced by the smallest normal float32: next to any edge inside the neighbourhood its
+        share of the attention is nil, and nodes whose edges all have weight zero attend without weights, not to NaN.
+        """
+        if not self.weighted_attention:
+            return edge_attr, None
+        weight = edge_attr[:, 0].detach().float()
+        return edge_attr[:, 1:], weight.clamp(min=torch.finfo(torch.float32).tiny).log()
+
     def prepare_qkve_edge_sharding(
         self,
         query: Tensor,
@@ -698,6 +725,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         size: Union[int, tuple[int, int]],
         num_chunks: int,
         edges_are_dst_sorted: bool,
+        edge_log_weight: Optional[Tensor] = None,
     ) -> Tensor:
         query, key, value, edges = self.prepare_qkve_edge_sharding(query, key, value, edges)
         query, key = self._apply_qk_norm(query, key)
@@ -711,6 +739,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             size,
             num_chunks,
             edges_are_dst_sorted=edges_are_dst_sorted,
+            edge_log_weight=edge_log_weight,
         )
 
         return einops.rearrange(out, "nodes heads vars -> nodes (heads vars)")
@@ -768,10 +797,13 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         model_comm_group: Optional[ProcessGroup],
         num_chunks: int,
         edges_are_dst_sorted: bool,
+        edge_log_weight: Optional[Tensor] = None,
     ) -> Tensor:
         query, key, value, edges, head_shard_sizes = self.shard_qkve_heads(
             query, key, value, edges, shard_info, batch_size, model_comm_group
         )
+        if edge_log_weight is not None:  # the same for all heads: every rank needs those of all edges
+            edge_log_weight = gather_tensor(edge_log_weight, 0, shard_info.edges, model_comm_group)
         query, key = self._apply_qk_norm(query, key)
 
         out = self.attention_block(
@@ -783,6 +815,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             size,
             num_chunks,
             edges_are_dst_sorted=edges_are_dst_sorted,
+            edge_log_weight=edge_log_weight,
         )
 
         return self.shard_output_seq(out, shard_info, head_shard_sizes, batch_size, model_comm_group)
@@ -796,6 +829,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         edge_index: Adj,
         size: Union[int, tuple[int, int]],
         edges_are_dst_sorted: bool = True,
+        edge_log_weight: Optional[Tensor] = None,
     ) -> Tensor:
         # self.conv requires size to be a tuple
         conv_size = (size, size) if isinstance(size, int) else size
@@ -812,12 +846,14 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
             if perm is not None:
                 edges = edges.index_select(0, perm)
+                if edge_log_weight is not None:
+                    edge_log_weight = edge_log_weight.index_select(0, perm)
 
             args_conv = (edges, csc, reverse)
         else:
             args_conv = (edges, edge_index, conv_size)
 
-        return self.conv(query, key, value, *args_conv)
+        return self.conv(query, key, value, *args_conv, edge_log_weight=edge_log_weight)
 
     def attention_block(
         self,
@@ -829,6 +865,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         size: Union[int, tuple[int, int]],
         num_chunks: int,
         edges_are_dst_sorted: bool = True,
+        edge_log_weight: Optional[Tensor] = None,
     ) -> Tensor:
         # split 1-hop edges into chunks, compute self.conv chunk-wise
         if num_chunks > 1:
@@ -839,6 +876,15 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
                 num_chunks=num_chunks,
                 edges_are_dst_sorted=edges_are_dst_sorted,
             )
+            log_weight_list = [None] * num_chunks
+            if edge_log_weight is not None:
+                log_weight_list, _ = sort_edges_1hop_chunks(
+                    num_nodes=size,
+                    edge_attr=edge_log_weight,
+                    edge_index=edge_index,
+                    num_chunks=num_chunks,
+                    edges_are_dst_sorted=edges_are_dst_sorted,
+                )
             # shape: (num_nodes, num_heads, out_channels_conv)
             out = torch.zeros((*query.shape[:-1], self.out_channels_conv), device=query.device)
             for i in range(num_chunks):
@@ -850,6 +896,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
                     edge_index=edge_index_list[i],
                     size=size,
                     edges_are_dst_sorted=edges_are_dst_sorted,
+                    edge_log_weight=log_weight_list[i],
                 )
         else:
             out = self.apply_gt(
@@ -860,6 +907,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
                 edge_index=edge_index,
                 size=size,
                 edges_are_dst_sorted=edges_are_dst_sorted,
+                edge_log_weight=edge_log_weight,
             )
 
         return out
@@ -915,6 +963,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         shard_strategy: str = "edges",
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
+        weighted_attention: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBlock.
@@ -946,6 +995,9 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
             Backend to use for graph transformer conv, options are "triton" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
+        weighted_attention: bool, by default False
+            The first column of edge_attr is a fixed, non-negative weight w of the edge, not a feature: the
+            attention is softmax(q.k / sqrt(d) + log w). An edge whose weight goes to zero leaves smoothly.
         """
 
         super().__init__(
@@ -961,6 +1013,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
             update_src_nodes=update_src_nodes,
             graph_attention_backend=graph_attention_backend,
             edge_pre_mlp=edge_pre_mlp,
+            weighted_attention=weighted_attention,
             **kwargs,
         )
 
@@ -1015,7 +1068,8 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
 
         x_r = self.lin_self(x[1])
 
-        query, key, value, edges = self.get_qkve(x, edge_attr)
+        edge_features, edge_log_weight = self.split_edge_weight(edge_attr)
+        query, key, value, edges = self.get_qkve(x, edge_features)
 
         if self.shard_strategy == "heads":
             out = self._forward_heads_sharded_attention(
@@ -1030,6 +1084,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
                 model_comm_group,
                 num_chunks=1,
                 edges_are_dst_sorted=edges_are_dst_sorted,
+                edge_log_weight=edge_log_weight,
             )
         else:
             out = self._forward_edges_sharded_attention(
@@ -1041,6 +1096,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
                 size,
                 num_chunks=1,
                 edges_are_dst_sorted=edges_are_dst_sorted,
+                edge_log_weight=edge_log_weight,
             )
 
         out = self.projection(out + x_r)
@@ -1077,6 +1133,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         shard_strategy: str = "edges",
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
+        weighted_attention: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBlock.
@@ -1106,6 +1163,9 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
             Backend to use for graph transformer conv, options are "triton" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
+        weighted_attention: bool, by default False
+            The first column of edge_attr is a fixed, non-negative weight w of the edge, not a feature: the
+            attention is softmax(q.k / sqrt(d) + log w). An edge whose weight goes to zero leaves smoothly.
         """
 
         super().__init__(
@@ -1121,6 +1181,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
             update_src_nodes=update_src_nodes,
             graph_attention_backend=graph_attention_backend,
             edge_pre_mlp=edge_pre_mlp,
+            weighted_attention=weighted_attention,
             **kwargs,
         )
 
@@ -1154,7 +1215,8 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
             attention_size = (x.size(0), x.size(0))
 
         # compute q on local nodes (dst), and k,v on local + halo nodes (src)
-        query, key, value, edges = self.get_qkve((x_plus_halo, x), edge_attr)
+        edge_features, edge_log_weight = self.split_edge_weight(edge_attr)
+        query, key, value, edges = self.get_qkve((x_plus_halo, x), edge_features)
 
         return self._forward_edges_sharded_attention(
             query,
@@ -1165,6 +1227,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
             attention_size,
             num_chunks,
             edges_are_dst_sorted=edges_are_dst_sorted,
+            edge_log_weight=edge_log_weight,
         )
 
     def _forward_heads_shard_strategy(
@@ -1179,7 +1242,8 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         num_chunks: int,
         edges_are_dst_sorted: bool,
     ) -> Tensor:
-        query, key, value, edges = self.get_qkve(x, edge_attr)
+        edge_features, edge_log_weight = self.split_edge_weight(edge_attr)
+        query, key, value, edges = self.get_qkve(x, edge_features)
 
         bipartite_shard_info = BipartiteGraphShardInfo(
             src_nodes=shard_info.nodes,
@@ -1199,6 +1263,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
             model_comm_group,
             num_chunks,
             edges_are_dst_sorted=edges_are_dst_sorted,
+            edge_log_weight=edge_log_weight,
         )
 
     def forward(

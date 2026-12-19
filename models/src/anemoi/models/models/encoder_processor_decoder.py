@@ -378,6 +378,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             src_size=static_graph[src_name].num_nodes,
             dst_size=static_graph[dst_name].num_nodes,
             trainable_size=layer_config.get("trainable_size", 0),
+            attention_weight_attribute=layer_config.get("attention_weight_attribute"),
         )
 
     def _build_encoding_graphproviders(

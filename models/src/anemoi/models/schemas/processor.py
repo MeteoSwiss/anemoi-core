@@ -51,6 +51,8 @@ class GraphTransformerProcessorSchema(TransformerModelComponent):
     "Number of layers of Graph Transformer processor. Default to 16."
     num_chunks: NonNegativeInt = Field(example=2)
     "Number of chunks to divide the layer into. Default to 2."
+    attention_weight_attribute: Optional[str] = Field(default=None)
+    "Edge attribute with a fixed, non-negative weight per edge that multiplies the attention. Default to None: no weights."
     qk_norm: bool = Field(example=False)
     "Normalize the query and key vectors. Default to False."
 

@@ -31,7 +31,7 @@ from tests.graph_stubs import stub_graph_geometry
 from ._distributed_runner import _run_distributed_test
 
 
-def _check_mapper_conditioning(*, rank, world_size, device, group, kind) -> None:
+def _check_mapper_conditioning(*, rank, world_size, device, group, kind, weighted=False) -> None:
     torch.manual_seed(42)
     channels = 4 * world_size
     config = dict(
@@ -56,7 +56,13 @@ def _check_mapper_conditioning(*, rank, world_size, device, group, kind) -> None
     if kind == "transformer":
         mapper = TransformerForwardMapper(**config, attention_implementation="scaled_dot_product_attention")
     else:
-        mapper = GraphTransformerForwardMapper(**config, edge_dim=1, shard_strategy=kind, graph_attention_backend="pyg")
+        mapper = GraphTransformerForwardMapper(
+            **config,
+            edge_dim=1 + weighted,
+            shard_strategy=kind,
+            graph_attention_backend="pyg",
+            attention_weight_attribute="weight" if weighted else None,
+        )
     mapper = mapper.to(device)
     reference = deepcopy(mapper)
 
@@ -69,6 +75,8 @@ def _check_mapper_conditioning(*, rank, world_size, device, group, kind) -> None
     src_ids = (dst_ids + torch.arange(2, device=device).repeat(n_dst)) % n_src
     edge_index = torch.stack((src_ids, dst_ids))
     edge_attr = torch.randn(len(dst_ids), 1, device=device)
+    if weighted:
+        edge_attr = torch.cat((torch.rand(len(dst_ids), 1, device=device), edge_attr), dim=1)
     values = [torch.randn(n, width, device=device) for n, width in ((n_src, 4), (n_dst, 3), (n_src, 2), (n_dst, 2))]
     weights = torch.randn(n_dst, channels, device=device)
     kwargs = dict(batch_size=1, edge_index=edge_index, edge_attr=edge_attr)
@@ -113,6 +121,18 @@ def test_mapper_conditioning_matches_unsharded_outputs_and_gradients(
         backend=distributed_backend,
         world_size=distributed_world_size,
         kind=kind,
+    )
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("kind", ["edges", "heads"])
+def test_mapper_with_weighted_attention_matches_unsharded(distributed_backend, distributed_world_size, kind) -> None:
+    _run_distributed_test(
+        _check_mapper_conditioning,
+        backend=distributed_backend,
+        world_size=distributed_world_size,
+        kind=kind,
+        weighted=True,
     )
 
 
