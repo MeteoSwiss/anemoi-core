@@ -43,6 +43,8 @@ class GraphTransformerEncoderSchema(TransformerModelComponent):
     "Edge attributes to consider in the model component features."
     attention_weight_attribute: Optional[str] = Field(default=None)
     "Edge attribute with a fixed, non-negative weight per edge that multiplies the attention. Default to None: no weights."
+    attention_weight_only: bool = Field(default=False)
+    "With attention_weight_attribute: the attention is the normalised weight alone, without queries and keys. Default to False."
     qk_norm: bool = Field(example=False)
     "Normalize the query and key vectors. Default to False."
 

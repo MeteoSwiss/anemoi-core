@@ -534,6 +534,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
         weighted_attention: bool = False,
+        weight_only_attention: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBlock.
@@ -567,6 +568,10 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         weighted_attention: bool, by default False
             The first column of edge_attr is a fixed, non-negative weight w of the edge, not a feature: the
             attention is softmax(q.k / sqrt(d) + log w). An edge whose weight goes to zero leaves smoothly.
+        weight_only_attention: bool, by default False
+            With ``weighted_attention``: the attention is the normalised weight alone, w / sum(w), the same for
+            every head. Queries and keys are not built, so what a node holds cannot choose the node; values and
+            edge features are as before.
         """
         super().__init__(**kwargs)
 
@@ -575,6 +580,9 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         self.weighted_attention = weighted_attention
         if weighted_attention:
             edge_dim = edge_dim - 1  # the weight is not a feature
+        if weight_only_attention and not weighted_attention:
+            raise ValueError("weight_only_attention needs weighted_attention: without weights there is no attention.")
+        self.weight_only_attention = weight_only_attention
 
         self.attn_channels = out_channels if attn_channels is None else attn_channels
         if self.attn_channels <= 0:
@@ -590,15 +598,16 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
         Linear = layer_kernels.Linear
         LayerNorm = layer_kernels.LayerNorm
-        self.lin_key = Linear(in_channels, num_heads * self.out_channels_conv)
-        self.lin_query = Linear(in_channels, num_heads * self.out_channels_conv)
+        if not weight_only_attention:
+            self.lin_key = Linear(in_channels, num_heads * self.out_channels_conv)
+            self.lin_query = Linear(in_channels, num_heads * self.out_channels_conv)
         self.lin_value = Linear(in_channels, num_heads * self.out_channels_conv)
         self.lin_self = Linear(in_channels, num_heads * self.out_channels_conv, bias=bias)
         self.lin_edge = Linear(edge_dim, num_heads * self.out_channels_conv)  # , bias=False)
 
         self.projection = Linear(self.attn_channels, out_channels)
 
-        if self.qk_norm:
+        if self.qk_norm and not weight_only_attention:
             self.q_norm = layer_kernels.QueryNorm(self.out_channels_conv)
             self.k_norm = layer_kernels.KeyNorm(self.out_channels_conv)
 
@@ -672,9 +681,14 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
     ):
         x_src, x_dst = x if isinstance(x, tuple) else (x, x)
 
-        query = self.lin_query(x_dst)
-        key = self.lin_key(x_src)
         value = self.lin_value(x_src)
+        if getattr(self, "weight_only_attention", False):  # absent in models pickled before the option existed
+            # Zero queries and keys: every score is 0, and both backends return softmax(log w) = w / sum(w).
+            query = value.new_zeros((x_dst.shape[0], value.shape[-1]))
+            key = value.new_zeros((x_src.shape[0], value.shape[-1]))
+        else:
+            query = self.lin_query(x_dst)
+            key = self.lin_key(x_src)
         edges = self.lin_edge(self.edge_pre_mlp(edge_attr))
 
         return query, key, value, edges
@@ -709,7 +723,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         return query, key, value, edges
 
     def _apply_qk_norm(self, query: Tensor, key: Tensor) -> tuple[Tensor, Tensor]:
-        if self.qk_norm:
+        if self.qk_norm and not getattr(self, "weight_only_attention", False):
             query = self.q_norm(query)
             key = self.k_norm(key)
 
@@ -964,6 +978,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
         weighted_attention: bool = False,
+        weight_only_attention: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBlock.
@@ -998,6 +1013,10 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         weighted_attention: bool, by default False
             The first column of edge_attr is a fixed, non-negative weight w of the edge, not a feature: the
             attention is softmax(q.k / sqrt(d) + log w). An edge whose weight goes to zero leaves smoothly.
+        weight_only_attention: bool, by default False
+            With ``weighted_attention``: the attention is the normalised weight alone, w / sum(w), the same for
+            every head. Queries and keys are not built, so what a node holds cannot choose the node; values and
+            edge features are as before.
         """
 
         super().__init__(
@@ -1014,6 +1033,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
             graph_attention_backend=graph_attention_backend,
             edge_pre_mlp=edge_pre_mlp,
             weighted_attention=weighted_attention,
+            weight_only_attention=weight_only_attention,
             **kwargs,
         )
 
@@ -1134,6 +1154,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
         weighted_attention: bool = False,
+        weight_only_attention: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBlock.
@@ -1166,6 +1187,10 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         weighted_attention: bool, by default False
             The first column of edge_attr is a fixed, non-negative weight w of the edge, not a feature: the
             attention is softmax(q.k / sqrt(d) + log w). An edge whose weight goes to zero leaves smoothly.
+        weight_only_attention: bool, by default False
+            With ``weighted_attention``: the attention is the normalised weight alone, w / sum(w), the same for
+            every head. Queries and keys are not built, so what a node holds cannot choose the node; values and
+            edge features are as before.
         """
 
         super().__init__(
@@ -1182,6 +1207,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
             graph_attention_backend=graph_attention_backend,
             edge_pre_mlp=edge_pre_mlp,
             weighted_attention=weighted_attention,
+            weight_only_attention=weight_only_attention,
             **kwargs,
         )
 

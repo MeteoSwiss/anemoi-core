@@ -173,6 +173,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
         attention_weight_attribute: Optional[str] = None,
+        attention_weight_only: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBaseMapper.
@@ -220,6 +221,9 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
             softmax(q.k / sqrt(d) + log w). With weights that go to zero at the edge of the neighbourhood, the
             output is continuous in space. The graph provider puts the weight in the first column of edge_attr, and
             edge_dim counts it. By default None, no weights.
+        attention_weight_only: bool, by default False
+            With ``attention_weight_attribute``: the attention is the normalised weight alone, w / sum(w). No
+            queries and keys, so the content of a node cannot win the attention. By default False.
         """
         super().__init__(
             in_channels_src=in_channels_src,
@@ -250,6 +254,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
             graph_attention_backend=graph_attention_backend,
             edge_pre_mlp=edge_pre_mlp,
             weighted_attention=attention_weight_attribute is not None,
+            weight_only_attention=attention_weight_only,
         )
 
         self.offload_layers(cpu_offload)
@@ -525,6 +530,7 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
         attention_weight_attribute: Optional[str] = None,
+        attention_weight_only: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerForwardMapper.
@@ -571,6 +577,9 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
             softmax(q.k / sqrt(d) + log w). With weights that go to zero at the edge of the neighbourhood, the
             output is continuous in space. The graph provider puts the weight in the first column of edge_attr, and
             edge_dim counts it. By default None, no weights.
+        attention_weight_only: bool, by default False
+            With ``attention_weight_attribute``: the attention is the normalised weight alone, w / sum(w). No
+            queries and keys, so the content of a node cannot win the attention. By default False.
         """
         assert out_channels_dst is None, "GraphTransformerForwardMapper does not support out_channels_dst."
         super().__init__(
@@ -591,6 +600,7 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
             graph_attention_backend=graph_attention_backend,
             edge_pre_mlp=edge_pre_mlp,
             attention_weight_attribute=attention_weight_attribute,
+            attention_weight_only=attention_weight_only,
             **kwargs,
         )
 
@@ -657,6 +667,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
         attention_weight_attribute: Optional[str] = None,
+        attention_weight_only: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBackwardMapper.
@@ -711,6 +722,9 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             softmax(q.k / sqrt(d) + log w). With weights that go to zero at the edge of the neighbourhood, the
             output is continuous in space. The graph provider puts the weight in the first column of edge_attr, and
             edge_dim counts it. By default None, no weights.
+        attention_weight_only: bool, by default False
+            With ``attention_weight_attribute``: the attention is the normalised weight alone, w / sum(w). No
+            queries and keys, so the content of a node cannot win the attention. By default False.
         """
         super().__init__(
             in_channels_src=in_channels_src,
@@ -730,6 +744,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             graph_attention_backend=graph_attention_backend,
             edge_pre_mlp=edge_pre_mlp,
             attention_weight_attribute=attention_weight_attribute,
+            attention_weight_only=attention_weight_only,
             **kwargs,
         )
 

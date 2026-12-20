@@ -212,3 +212,94 @@ def test_provider_refuses_bad_weights(bad):
         create_graph_provider(
             graph=graph, edge_attribute_names=[], src_size=N_SRC, dst_size=N_DST, attention_weight_attribute="weight"
         )
+
+
+# ----------------------------------------------------------------------------- attention_weight_only
+def _weight_only_pair(cls=GraphTransformerBackwardMapper, **kwargs):
+    """A mapper with attention_weight_only, and the ordinary weighted one with the same values and zero queries."""
+    out = {"out_channels_dst": 5} if cls is GraphTransformerBackwardMapper else {}
+    only = _mapper(True, cls=cls, attention_weight_only=True, **out, **kwargs)
+    reference = _mapper(True, cls=cls, **out, **kwargs)
+    missing = reference.load_state_dict(only.state_dict(), strict=False)
+    assert not missing.unexpected_keys
+    assert all(k.split(".")[1] in ("lin_query", "lin_key", "q_norm", "k_norm") for k in missing.missing_keys)
+    torch.nn.init.zeros_(reference.proc.lin_query.weight)  # q = 0: every score is 0
+    torch.nn.init.zeros_(reference.proc.lin_query.bias)
+    return only, reference
+
+
+@pytest.mark.parametrize("cls", [GraphTransformerForwardMapper, GraphTransformerBackwardMapper])
+@pytest.mark.parametrize("option", [{}, {"num_chunks": 4}, {"shard_strategy": "heads"}])
+def test_weight_only_is_attention_with_zero_scores(cls, option):
+    x, edge_index, features, weight = _inputs()
+    edge_attr = torch.cat([weight, features], 1)
+    only, reference = _weight_only_pair(cls, **option)
+    expected = _run(reference, x, edge_index, edge_attr)
+    torch.testing.assert_close(_run(only, x, edge_index, edge_attr), expected)
+    order = torch.randperm(len(weight), generator=torch.Generator().manual_seed(2))
+    torch.testing.assert_close(_run(only, x, edge_index[:, order], edge_attr[order], edges_are_dst_sorted=False), expected)
+    assert not torch.allclose(_run(only, x, edge_index, torch.cat([weight.flip(0), features], 1)), expected)
+
+
+def test_weight_only_attention_is_the_normalised_weight():
+    x, edge_index, features, weight = _inputs()
+    mapper = _mapper(True, attention_weight_only=True)
+    seen = {}
+
+    def spy(module, args, kwargs, output):
+        query, key, value, edges, index = args[:5]
+        share = weight / torch.zeros(N_DST, 1).index_add_(0, index[1], weight)[index[1]]
+        seen["scores"] = (query.abs().max().item(), key.abs().max().item())
+        seen["out"] = output
+        seen["expected"] = torch.zeros_like(output).index_add_(0, index[1], (value[index[0]] + edges) * share[:, None])
+
+    mapper.proc.conv.register_forward_hook(spy, with_kwargs=True)
+    _run(mapper, x, edge_index, torch.cat([weight, features], 1))
+    assert seen["scores"] == (0.0, 0.0)
+    torch.testing.assert_close(seen["out"], seen["expected"])
+
+
+def test_weight_only_has_no_queries_and_keys_and_trains_all_it_has():
+    x, edge_index, features, weight = _inputs()
+    mapper = _mapper(True, attention_weight_only=True, qk_norm=True)
+    names = [name for name, _ in mapper.named_parameters()]
+    assert not any(part in name for name in names for part in ("lin_query", "lin_key", "q_norm", "k_norm"))
+    default, explicit = _mapper(True), _mapper(True, attention_weight_only=False)
+    assert default.state_dict().keys() == explicit.state_dict().keys()
+    edge_attr = torch.cat([weight, features], 1)
+    assert torch.equal(_run(default, x, edge_index, edge_attr), _run(explicit, x, edge_index, edge_attr))
+    _run(mapper, x, edge_index, edge_attr).square().sum().backward()
+    unused = [name for name, p in mapper.named_parameters() if p.grad is None]
+    assert not unused, unused  # DDP refuses parameters without a gradient
+
+
+def test_weight_only_needs_weights():
+    with pytest.raises(ValueError, match="weight_only_attention needs weighted_attention"):
+        _mapper(False, attention_weight_only=True)
+
+
+def test_weight_only_model_pickled_before_the_option_runs():
+    x, edge_index, features, weight = _inputs()
+    mapper = _mapper(True)
+    edge_attr = torch.cat([weight, features], 1)
+    expected = _run(mapper, x, edge_index, edge_attr)
+    del mapper.proc.__dict__["weight_only_attention"]
+    assert torch.equal(_run(mapper, x, edge_index, edge_attr), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the triton backend needs a GPU")
+def test_weight_only_triton_is_pyg():
+    from anemoi.models.triton.utils import is_triton_available
+
+    if not is_triton_available():
+        pytest.skip("triton is not available")
+    x, edge_index, features, weight = _inputs()
+    edge_attr = torch.cat([weight, features], 1)
+    pyg = _mapper(True, cls=GraphTransformerBackwardMapper, out_channels_dst=5, attention_weight_only=True)
+    triton = _mapper(
+        True, cls=GraphTransformerBackwardMapper, out_channels_dst=5, attention_weight_only=True, graph_attention_backend="triton"
+    )
+    triton.load_state_dict(pyg.state_dict())
+    expected = _run(pyg, x, edge_index, edge_attr)
+    out = _run(triton.cuda(), tuple(t.cuda() for t in x), edge_index.cuda(), edge_attr.cuda())
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=1e-5)
