@@ -9,11 +9,14 @@
 
 
 import logging
+import math
 from typing import TYPE_CHECKING, Optional
 
 import einops
+import numpy as np
 import torch
 from hydra.utils import instantiate
+from scipy.spatial import cKDTree
 from torch import Tensor
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.data import HeteroData
@@ -63,7 +66,10 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     gets its own noise on every fine node, drawn at every step (see :meth:`_fine_independent_noise`). Its
     embedding is concatenated to the projected global noise, so the model sets the ``condition_shape`` of
     the fine processor's layer norm to the sum of both widths. Without it, members share all scales finer
-    than the global hidden mesh.
+    than the global hidden mesh. With ``fine_level.noise_smoothing_neighbours: k`` as well, each fine
+    node's noise is the mean of the drawn noise over its ``k`` nearest fine nodes, itself included, times
+    ``sqrt(k)``: still unit variance, but correlated over about the radius of ``k`` nodes rather than
+    white (see :meth:`_smooth_fine_noise`).
 
     ``fine_level.coarse_to_fine.source`` sets what the coarse-to-fine mapper reads:
 
@@ -316,6 +322,22 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             self.fine_noise_injector = instantiate(fine_level.noise_injector, _recursive_=False)
             condition_shape = self.noise_injector.noise_channels + self.fine_noise_injector.noise_channels
             processor_kwargs["layer_kernels"] = {"LayerNorm": {"condition_shape": condition_shape}}  # merged
+
+        # The neighbours follow from the graph, so they are not saved: checkpoints have the same keys with or
+        # without the smoothing.
+        smoothing = fine_level.get("noise_smoothing_neighbours")
+        neighbours = None
+        if smoothing is not None:
+            if self.fine_noise_injector is None:
+                raise ValueError("fine_level.noise_smoothing_neighbours needs fine_level.noise_injector.")
+            if self.fine_noise_injector.noise_graph_provider is not None:
+                raise ValueError(
+                    "fine_level.noise_smoothing_neighbours needs a fine noise drawn on the fine nodes, "
+                    "without noise_matrix or noise_edges_name."
+                )
+            neighbours = nearest_nodes(static_graph[self.fine_hidden_name].x, int(smoothing))
+            LOGGER.info("Fine noise averaged over the %d nearest fine nodes.", neighbours.shape[1])
+        self.register_buffer("fine_noise_neighbours", neighbours, persistent=False)
 
         self.fine_processor_graph_provider = graph_provider("processor", fine_level.processor)
         self.fine_processor = instantiate(
@@ -688,6 +710,14 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         """
         device = x_fine.device
         generator = torch.cuda.default_generators[device.index] if device.type == "cuda" else torch.default_generator
+        # Absent in models pickled before fine_level.noise_smoothing_neighbours existed.
+        neighbours = getattr(self, "fine_noise_neighbours", None)
+        if neighbours is not None:
+            if model_is_distributed(kwargs.get("model_comm_group")):
+                raise NotImplementedError(
+                    "fine_level.noise_smoothing_neighbours needs all fine nodes on one rank; use one GPU per model."
+                )
+            kwargs["noise_transform"] = self._smooth_fine_noise
         state = generator.get_state()
         try:
             seed = torch.randint(2**63 - 1, (1,), generator=generator, device=device)
@@ -695,3 +725,32 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             return self.fine_noise_injector(x_fine, **kwargs)[1]
         finally:
             generator.set_state(state)
+
+    def _smooth_fine_noise(self, noise: Tensor) -> Tensor:
+        """The drawn fine noise, ``(batch ensemble grid, channels)``, averaged over each node's nearest nodes.
+
+        The mean of ``k`` independent standard normal values times ``sqrt(k)`` is standard normal again, so
+        the variance is unchanged, exactly, not rescaled by a batch statistic. Two nodes are correlated by
+        the fraction of their ``k`` neighbours they share.
+        """
+        neighbours = self.fine_noise_neighbours.to(noise.device)
+        grid, k = neighbours.shape
+        rows = noise.reshape(-1, grid, noise.shape[-1])
+        return (rows[:, neighbours].sum(dim=2) / math.sqrt(k)).reshape(noise.shape)
+
+
+def nearest_nodes(coordinates: Tensor, k: int) -> Tensor:
+    """The ``k`` nearest nodes of each node, itself included, as ``(num_nodes, k)`` indices.
+
+    ``coordinates`` are ``(num_nodes, 2)`` latitudes and longitudes in radians; the distance is the chord,
+    which orders the nodes as the great-circle distance does.
+    """
+    lat, lon = coordinates.detach().cpu().double().numpy().T
+    xyz = np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], axis=-1)
+    if not 1 <= k <= len(xyz):
+        raise ValueError(f"fine_level.noise_smoothing_neighbours must be between 1 and {len(xyz)}, got {k}.")
+    _, index = cKDTree(xyz).query(xyz, k=k)
+    index = index.reshape(len(xyz), k)
+    if not (index == np.arange(len(xyz))[:, None]).any(axis=1).all():
+        raise ValueError("Some fine nodes share their coordinates: their k nearest nodes are ambiguous.")
+    return torch.from_numpy(index).long()

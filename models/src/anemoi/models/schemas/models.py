@@ -427,6 +427,9 @@ class FineLevelSchema(BaseModel):
     noise_injector: Optional[NoiseConditioningSchema] = Field(default=None)
     """Independent noise per member and fine node, concatenated to the projected global noise conditioning. Off if None.
     The condition_shape of the fine processor's LayerNorm is then set to the sum of the two noise_channels_dim."""
+    noise_smoothing_neighbours: Optional[PositiveInt] = Field(default=None, examples=[19])
+    """Average the independent fine noise over each fine node's k nearest fine nodes (itself included), times sqrt(k):
+    unit variance, correlated over about the radius of k nodes. Needs noise_injector; off if None."""
     node_trainable_parameters: dict[str, NonNegativeInt] = Field(
         default_factory=dict, examples=[{"lam": 8, "hidden_fine": 8}]
     )
@@ -439,6 +442,13 @@ class FineLevelSchema(BaseModel):
     "Processor of the fine mesh."
     decoder: FineLevelDecoderSchema
     "Decoder from the fine mesh to the dataset."
+
+    @model_validator(mode="after")
+    def check_noise_smoothing(self) -> FineLevelSchema:
+        if self.noise_smoothing_neighbours is not None and self.noise_injector is None:
+            msg = "fine_level.noise_smoothing_neighbours needs fine_level.noise_injector."
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def check_num_channels(self) -> FineLevelSchema:

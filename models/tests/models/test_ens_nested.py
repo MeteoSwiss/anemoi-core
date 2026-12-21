@@ -967,6 +967,115 @@ def test_fine_noise_config_is_checked(graph):
         _build(AnemoiEnsModelEncProcDecNested, *graph, config)
 
 
+SMOOTHING = 7
+
+
+def _smoothing_config(neighbours: int | None = SMOOTHING) -> DictConfig:
+    config = _noise_config()
+    config.fine_level.noise_smoothing_neighbours = neighbours
+    return config
+
+
+def _overlap(neighbours: torch.Tensor) -> torch.Tensor:
+    """The fraction of their neighbours that two nodes share: the correlation of their smoothed noise."""
+    grid, k = neighbours.shape
+    members = torch.zeros(grid, grid)
+    members[torch.arange(grid).repeat_interleave(k), neighbours.flatten()] = 1
+    return members @ members.T / k
+
+
+def test_without_noise_smoothing_the_model_is_unchanged(graph):
+    """``noise_smoothing_neighbours: None`` is the model without the key: same weights, outputs and RNG stream;
+    with it, the checkpoint has the same keys, and loads strictly both ways."""
+    runs, states = [], []
+    for config in (_noise_config(), _smoothing_config(None), _smoothing_config()):
+        torch.manual_seed(0)
+        model = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+        states.append(model.state_dict())
+        runs.append(_forecast(model, _inputs(graph[0])))
+    absent, off, on = states
+    assert absent.keys() == off.keys() == on.keys()
+    assert all(torch.equal(absent[key], off[key]) and torch.equal(off[key], on[key]) for key in absent)
+    (y_absent, rng_absent), (y_off, rng_off) = runs[:2]
+    assert torch.equal(rng_absent, rng_off)
+    for a, b in zip(y_absent, y_off, strict=True):
+        assert all(torch.equal(a[name].values, b[name].values) for name in ("data", "lam"))
+    model.load_state_dict(absent, strict=True)  # the smoothed model, from a checkpoint without the option
+    assert model.fine_noise_neighbours.shape == (graph[0]["hidden_fine"].num_nodes, SMOOTHING)
+
+
+def test_smoothed_fine_noise_is_the_mean_over_the_neighbours(graph):
+    """The noise fed to the embedding is the same draw, averaged; the parent and the RNG stream are untouched."""
+    torch.manual_seed(0)
+    plain = _build(AnemoiEnsModelEncProcDecNested, *graph, _noise_config())
+    smooth = _build(AnemoiEnsModelEncProcDecNested, *graph, _smoothing_config())
+    smooth.load_state_dict(plain.state_dict(), strict=True)
+    runs, draws = [], []
+    for model in (plain, smooth):
+        with _record_noise(model) as noise:
+            runs.append(_forecast(model, _inputs(graph[0], batch_size=2)))
+        draws.append(noise)
+    (y_plain, rng_plain), (y_smooth, rng_smooth) = runs
+    assert torch.equal(rng_plain, rng_smooth)
+    for a, b in zip(y_plain, y_smooth, strict=True):
+        assert torch.equal(a["data"].values, b["data"].values)
+        assert not torch.equal(a["lam"].values, b["lam"].values)
+    assert all(torch.equal(a, b) for a, b in zip(draws[0]["parent"], draws[1]["parent"], strict=True))
+
+    neighbours = smooth.fine_noise_neighbours
+    num_nodes = graph[0]["hidden_fine"].num_nodes
+    assert (neighbours == torch.arange(num_nodes)[:, None]).any(dim=1).all()
+    for raw, smoothed in zip(draws[0]["fine"], draws[1]["fine"], strict=True):
+        rows = raw.reshape(-1, num_nodes, raw.shape[-1])
+        expected = rows[:, neighbours].mean(dim=2) * SMOOTHING**0.5
+        torch.testing.assert_close(smoothed, expected.reshape(raw.shape))
+
+
+def test_smoothed_fine_noise_has_unit_variance_and_the_overlap_as_correlation(graph):
+    torch.manual_seed(0)
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, _smoothing_config())
+    num_nodes, fields = graph[0]["hidden_fine"].num_nodes, 4000
+    noise = model._smooth_fine_noise(torch.randn(fields * num_nodes, 1))
+    values = noise.reshape(fields, num_nodes)
+    assert abs(values.var() - 1) < 5 * (2 / values.numel()) ** 0.5
+    correlation = torch.corrcoef(values.T)
+    expected = _overlap(model.fine_noise_neighbours)
+    assert (correlation - expected).abs().max() < 5 / fields**0.5
+    assert (expected.diagonal() == 1).all() and ((expected > 0) & (expected < 1)).any()
+
+
+def test_smoothed_fine_noise_trains_the_fine_level(graph):
+    torch.manual_seed(0)
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, _smoothing_config())
+    torch.manual_seed(7)
+    (_step(model, _inputs(graph[0]), fcstep=0)["lam"].values ** 2).mean().backward()
+    gradients = {name: p.grad for name, p in model.named_parameters() if name.startswith("fine_noise_injector.")}
+    assert gradients and all(g is not None and torch.isfinite(g).all() for g in gradients.values())
+    assert any(g.abs().sum() > 0 for g in gradients.values())
+
+
+def test_noise_smoothing_is_refused_where_it_cannot_work(graph, monkeypatch):
+    schema = TypeAdapter(ModelSchema)
+    config = OmegaConf.to_container(_smoothing_config())
+    config["output_mask"] = {"datasets": {}}
+    assert schema.validate_python(config).fine_level.noise_smoothing_neighbours == SMOOTHING
+    config["fine_level"]["noise_injector"] = None
+    with pytest.raises(ValidationError, match="noise_smoothing_neighbours needs"):
+        schema.validate_python(config)
+    config = _smoothing_config()
+    config.fine_level.noise_injector = None
+    with pytest.raises(ValueError, match="noise_smoothing_neighbours needs"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+
+    torch.manual_seed(0)
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, _smoothing_config())
+    monkeypatch.setattr("anemoi.models.models.ens_nested.model_is_distributed", lambda group: True)
+    num_nodes = graph[0]["hidden_fine"].num_nodes
+    kwargs = {"batch_size": 1, "ensemble_size": 1, "grid_size": num_nodes, "grid_shard_sizes": None}
+    with pytest.raises(NotImplementedError, match="one GPU per model"):
+        model._fine_independent_noise(torch.zeros(num_nodes, 8), model_comm_group=object(), **kwargs)
+
+
 def test_weighted_coarse_to_fine_attention(graph, models):
     """``coarse_to_fine.attention_weight_attribute`` weights the link to the global state; nothing else changes."""
     nested = models[0]["latent"]

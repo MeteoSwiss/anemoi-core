@@ -9,6 +9,7 @@
 
 import logging
 from abc import ABC, abstractmethod
+from typing import Callable
 from typing import Optional
 
 import einops
@@ -179,7 +180,13 @@ class NoiseConditioning(BaseNoiseInjector):
         grid_shard_sizes: ShardSizes,
         noise_dtype: torch.dtype = torch.float32,
         model_comm_group: Optional[ProcessGroup] = None,
+        noise_transform: Optional[Callable[[Tensor], Tensor]] = None,
     ) -> tuple[Tensor, Tensor]:
+        """The input, unchanged, and the embedded noise.
+
+        ``noise_transform``, if given, is applied to the drawn noise, in the row layout of ``x``, just
+        before the embedding. It draws nothing, so the RNG stream is the same with or without it.
+        """
 
         # Every rank draws the noise for the whole group and keeps its own part (see draw_noise), so the noise
         # does not depend on how the model is split across ranks.
@@ -220,6 +227,9 @@ class NoiseConditioning(BaseNoiseInjector):
                 shard_dim=0,
             )
             noise = noise * self.noise_std
+
+        if noise_transform is not None:
+            noise = noise_transform(noise)
 
         noise = checkpoint(self.noise_mlp, noise, use_reentrant=False)
 
