@@ -71,6 +71,16 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     ``sqrt(k)``: still unit variance, but correlated over about the radius of ``k`` nodes rather than
     white (see :meth:`_smooth_fine_noise`).
 
+    With ``fine_level.decoder.noise_injector`` (a ``NoiseConditioning`` config, off by default), each member
+    also gets noise on every point of the regional dataset, drawn at every step from a third stream (see
+    :meth:`_fine_decoder_noise`). Its embedding conditions the decoder's layer norms at those points, which
+    become :class:`AffineConditionalLayerNorm`: the trained weights of a model without the option load, the
+    new ones start at zero, and the output is then unchanged. Without it, two members differ between two
+    fine nodes only as far as the decoder's blend of the nodes lets them.
+    ``fine_level.decoder.noise_length_scales_km`` gives every drawn channel a length scale: the channel is
+    smoothed over the points with a compact kernel of that standard deviation and keeps variance 1 (see
+    :func:`smoothing_matrix`); 0 leaves it white.
+
     ``fine_level.coarse_to_fine.source`` sets what the coarse-to-fine mapper reads:
 
     * ``latent`` (default): the global latent after the processor and the latent skip, on the hidden
@@ -126,6 +136,10 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     _fine_shuffled_latent: Optional[Tensor] = None
     _fine_previous_latent: Optional[Tensor] = None
     _fine_set_latent: Optional[Tensor] = None
+    # Decoder noise. The smoothing matrices follow from the points' coordinates; they are built at the first
+    # call and are neither saved nor pickled.
+    fine_decoder_noise_scales: Optional[tuple[float, ...]] = None
+    _fine_decoder_noise_matrices: Optional[dict] = None
 
     def __init__(
         self,
@@ -365,6 +379,31 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             if not isinstance(feature, EncodedDataFeature):  # it checks the parent's encoders; the fine one exists
                 feature.validate()
         self.fine_decoder_graph_provider = graph_provider("decoder", fine_level.decoder.mapper)
+        decoder_kwargs = {}
+        self.fine_decoder_noise_injector = None
+        scales = fine_level.decoder.get("noise_length_scales_km")
+        if fine_level.decoder.get("noise_injector") is not None:
+            self.fine_decoder_noise_injector = instantiate(fine_level.decoder.noise_injector, _recursive_=False)
+            if self.fine_decoder_noise_injector.noise_graph_provider is not None:
+                raise ValueError(
+                    "fine_level.decoder.noise_injector draws on the dataset's points: no noise_matrix or noise_edges_name."
+                )
+            channels = self.fine_decoder_noise_injector.noise_channels
+            if scales is not None and any(scale > 0 for scale in scales):
+                if len(scales) != channels:
+                    raise ValueError(
+                        f"fine_level.decoder.noise_length_scales_km has {len(scales)} values, the noise {channels} channels."
+                    )
+                self.fine_decoder_noise_scales = tuple(float(scale) for scale in scales)
+            # The norms keep the weights of nn.LayerNorm and gain a scale and bias from the noise, zero at first.
+            decoder_kwargs["layer_kernels"] = {  # merged
+                "LayerNorm": {
+                    "_target_": "anemoi.models.layers.normalization.AffineConditionalLayerNorm",
+                    "condition_shape": channels,
+                }
+            }
+        elif scales is not None:
+            raise ValueError("fine_level.decoder.noise_length_scales_km needs fine_level.decoder.noise_injector.")
         self.fine_decoder = instantiate(
             fine_level.decoder.mapper,
             _recursive_=False,
@@ -372,6 +411,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             in_channels_dst=self.fine_target_features.dim,
             out_channels_dst=self.output_dim[self.fine_dataset],
             edge_dim=self.fine_decoder_graph_provider.edge_dim,
+            **decoder_kwargs,
         )
 
         assert self.fine_encoder.hidden_dim == num_channels and self.fine_processor.num_channels == num_channels, (
@@ -594,6 +634,20 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             dst_coords=flat_template.coordinates,
             model_comm_group=model_comm_group,
         )
+        decoder_kwargs = {}
+        # Absent in models pickled before fine_level.decoder.noise_injector existed.
+        if getattr(self, "fine_decoder_noise_injector", None) is not None:
+            # (None, noise): the fine nodes are not conditioned again, the dataset's points are.
+            decoder_kwargs["cond"] = (
+                None,
+                self._fine_decoder_noise(
+                    x_target,
+                    target_template.coordinates,
+                    batch_size=batch.batch_size,
+                    ensemble_size=batch.ensemble_size,
+                    model_comm_group=model_comm_group,
+                ),
+            )
         x_out = self.fine_decoder(
             (x_fine_proc, x_target),
             batch_size=batch_size,
@@ -604,6 +658,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             edge_index=edge_index,
             model_comm_group=model_comm_group,
             keep_x_dst_sharded=latent.in_out_sharded[name],
+            **decoder_kwargs,
         )
         return self._assemble_output(
             x_out,
@@ -688,6 +743,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         state.pop("_fine_shuffled_latent", None)
         state.pop("_fine_previous_latent", None)
         state.pop("_fine_set_latent", None)
+        state.pop("_fine_decoder_noise_matrices", None)
         return state
 
     def _fine_noise(self, latent_noise: Tensor, batch_size: int) -> Tensor:
@@ -708,8 +764,6 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         the same on the ranks of a model group, and comes back when activation checkpointing restores the
         RNG state. Without the reseeding it would be the parent's noise of the next step.
         """
-        device = x_fine.device
-        generator = torch.cuda.default_generators[device.index] if device.type == "cuda" else torch.default_generator
         # Absent in models pickled before fine_level.noise_smoothing_neighbours existed.
         neighbours = getattr(self, "fine_noise_neighbours", None)
         if neighbours is not None:
@@ -718,13 +772,84 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
                     "fine_level.noise_smoothing_neighbours needs all fine nodes on one rank; use one GPU per model."
                 )
             kwargs["noise_transform"] = self._smooth_fine_noise
+        return self._draw_from_own_stream(self.fine_noise_injector, x_fine, stream=0, **kwargs)
+
+    @staticmethod
+    def _draw_from_own_stream(injector: NoiseConditioning, x: Tensor, stream: int, **kwargs) -> Tensor:
+        """The embedded noise of ``injector``, drawn from stream ``stream`` of the current RNG state.
+
+        The generator is reseeded with the ``stream + 1``-th number it would draw next, and put back
+        afterwards. Streams of one state are independent of each other, and none moves the generator.
+        """
+        device = x.device
+        generator = torch.cuda.default_generators[device.index] if device.type == "cuda" else torch.default_generator
         state = generator.get_state()
         try:
-            seed = torch.randint(2**63 - 1, (1,), generator=generator, device=device)
+            for _ in range(stream + 1):
+                seed = torch.randint(2**63 - 1, (1,), generator=generator, device=device)
             generator.manual_seed(int(seed))
-            return self.fine_noise_injector(x_fine, **kwargs)[1]
+            return injector(x, **kwargs)[1]
         finally:
             generator.set_state(state)
+
+    def _fine_decoder_noise(
+        self,
+        x_target: Tensor,
+        coordinates: Tensor,
+        batch_size: int,
+        ensemble_size: int,
+        model_comm_group: Optional[ProcessGroup] = None,
+    ) -> Tensor:
+        """The embedded noise of the decoder: one draw per sample, member and point of the regional dataset.
+
+        Drawn as the fine-mesh noise is (see :meth:`_fine_independent_noise`), from the next stream of the
+        same RNG state: the parent's and the fine mesh's draws are the ones they make without it. Channels
+        with a length scale are smoothed over the points of each member.
+        """
+        if model_is_distributed(model_comm_group):
+            raise NotImplementedError("fine_level.decoder.noise_injector needs all points on one rank.")
+        grid_size = coordinates.shape[0]
+        transform = None
+        if self.fine_decoder_noise_scales is not None:
+            matrices = self._decoder_noise_matrices(coordinates, x_target.device)
+
+            def transform(noise: Tensor) -> Tensor:
+                # (batch ensemble grid, channels) -> one column per sample, member and channel
+                # In float32, whatever the autocast: sparse products have no bfloat16 kernel on CPU.
+                columns = noise.reshape(-1, grid_size, noise.shape[-1]).permute(1, 0, 2).float()
+                out = columns.clone()
+                with torch.autocast(device_type=noise.device.type, enabled=False):
+                    for scale, matrix in matrices.items():
+                        channels = [i for i, value in enumerate(self.fine_decoder_noise_scales) if value == scale]
+                        smooth = torch.sparse.mm(matrix, columns[:, :, channels].reshape(grid_size, -1))
+                        out[:, :, channels] = smooth.reshape(grid_size, -1, len(channels)).to(out.dtype)
+                return out.permute(1, 0, 2).reshape(noise.shape).to(noise.dtype)
+
+        return self._draw_from_own_stream(
+            self.fine_decoder_noise_injector,
+            x_target,
+            stream=1,
+            batch_size=batch_size,
+            ensemble_size=ensemble_size,
+            grid_size=grid_size,
+            grid_shard_sizes=None,
+            model_comm_group=model_comm_group,
+            noise_transform=transform,
+        )
+
+    def _decoder_noise_matrices(self, coordinates: Tensor, device: torch.device) -> dict[float, Tensor]:
+        """The smoothing matrix of every length scale above 0, built at the first call for these points."""
+        matrices = self._fine_decoder_noise_matrices
+        if matrices is None or any(m.device != device or m.shape[0] != len(coordinates) for m in matrices.values()):
+            scales = sorted({scale for scale in self.fine_decoder_noise_scales if scale > 0})
+            matrices = {scale: smoothing_matrix(coordinates, scale).to(device) for scale in scales}
+            LOGGER.info(
+                "Decoder noise smoothed over %s km: %s neighbours per point on average.",
+                scales,
+                [round(m._nnz() / m.shape[0], 1) for m in matrices.values()],
+            )
+            self._fine_decoder_noise_matrices = matrices
+        return matrices
 
     def _smooth_fine_noise(self, noise: Tensor) -> Tensor:
         """The drawn fine noise, ``(batch ensemble grid, channels)``, averaged over each node's nearest nodes.
@@ -754,3 +879,30 @@ def nearest_nodes(coordinates: Tensor, k: int) -> Tensor:
     if not (index == np.arange(len(xyz))[:, None]).any(axis=1).all():
         raise ValueError("Some fine nodes share their coordinates: their k nearest nodes are ambiguous.")
     return torch.from_numpy(index).long()
+
+
+def smoothing_matrix(coordinates: Tensor, length_scale_km: float, radius_km: float = 6371.0) -> Tensor:
+    """A sparse matrix, CSR, that turns white noise on the points into smooth noise of variance 1.
+
+    ``coordinates`` are ``(num_points, 2)`` latitudes and longitudes in radians. Each row holds the biweight
+    kernel ``(1 - d^2 / R^2)^2`` of the distances ``d < R`` to the points around, the point included, with
+    ``R = sqrt(8) x length_scale_km``: a compact kernel whose standard deviation along any direction is the
+    length scale. A row is divided by its Euclidean norm, so the variance is 1 at every point, also at the
+    edge of the domain and where the points are denser.
+    """
+    lat, lon = coordinates.detach().cpu().double().numpy().T
+    xyz = np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], axis=-1)
+    reach = math.sqrt(8.0) * length_scale_km / radius_km  # as a chord, equal to the arc at these distances
+    tree = cKDTree(xyz)
+    pairs = tree.sparse_distance_matrix(tree, reach, output_type="coo_matrix")
+    pairs.data = (1.0 - (pairs.data / reach) ** 2) ** 2
+    matrix = pairs.tocsr()
+    norms = np.sqrt(np.asarray(matrix.multiply(matrix).sum(axis=1)).ravel())
+    matrix = matrix.multiply(1.0 / norms[:, None]).tocsr()
+    matrix.sort_indices()
+    return torch.sparse_csr_tensor(
+        torch.from_numpy(matrix.indptr.astype(np.int32)),
+        torch.from_numpy(matrix.indices.astype(np.int32)),
+        torch.from_numpy(matrix.data.astype(np.float32)),
+        size=matrix.shape,
+    )

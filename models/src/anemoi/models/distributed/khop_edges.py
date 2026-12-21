@@ -125,7 +125,11 @@ class GraphPartition:
         cond_subset = None
         if cond is not None:
             cond_src, cond_dst = cond
-            cond_subset = (cond_src[src_ids], cond_dst[dst_range])
+            # Either side may be None: that side is not conditioned.
+            cond_subset = (
+                None if cond_src is None else cond_src[src_ids],
+                None if cond_dst is None else cond_dst[dst_range],
+            )
 
         return (x_src_subset, x_dst_subset), edge_attr_subset, edge_index_subset, cond_subset
 

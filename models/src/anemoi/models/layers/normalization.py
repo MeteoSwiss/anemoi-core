@@ -99,6 +99,37 @@ class ConditionalLayerNorm(nn.Module):
         return out.type_as(x) if self.autocast else out
 
 
+class AffineConditionalLayerNorm(nn.LayerNorm):
+    """``nn.LayerNorm`` with its own weight and bias, and a scale and bias from an optional condition.
+
+    x_norm = (1 + a(u)) * LayerNorm(x) + b(u)
+
+    Without ``cond`` it is ``nn.LayerNorm``. ``weight`` and ``bias`` keep the names of ``nn.LayerNorm``,
+    so the weights of a model trained with ``nn.LayerNorm`` load into it; ``cond_scale`` and ``cond_bias``
+    are new and start at zero, so the output is then that of the trained layer (under autocast: in the
+    precision of the autocast, which is what the next layer reads). Unlike
+    :class:`ConditionalLayerNorm`, which has no weights of its own and needs a condition.
+    """
+
+    def __init__(self, normalized_shape: int, condition_shape: int = 16, **kwargs) -> None:
+        super().__init__(normalized_shape, **kwargs)
+        self.cond_scale = nn.Linear(condition_shape, normalized_shape)
+        self.cond_bias = nn.Linear(condition_shape, normalized_shape)
+        for layer in (self.cond_scale, self.cond_bias):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def forward(self, x: Tensor, cond: Tensor | None = None) -> Tensor:
+        out = super().forward(x)
+        if cond is None:
+            return out
+        scale = self.cond_scale(cond)
+        # Under autocast the norm is in float32 and the layer after it casts it down again: cast it here, so that the
+        # products are in the lower precision too. The values that layer reads are the same.
+        out = out.to(scale.dtype)
+        return torch.addcmul(out, out, scale).add_(self.cond_bias(cond))
+
+
 class TritonConditionalLayerNorm(ConditionalLayerNorm):
     """Conditional Layer Normalization computed by fused Triton kernels on the GPU.
 

@@ -437,8 +437,12 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
         x_dst, shard_sizes_dst = ensure_sharded(x_dst, 0, shard_sizes_dst, model_comm_group)
         edge_attr, shard_sizes_edges = ensure_sharded(edge_attr, 0, shard_sizes_edges, model_comm_group)
         if cond is not None:
-            cond_src, _ = ensure_sharded(cond[0], 0, shard_info.src_nodes, model_comm_group)
-            cond_dst, _ = ensure_sharded(cond[1], 0, shard_info.dst_nodes, model_comm_group)
+            # Either side may be None: that side is not conditioned.
+            cond_src, cond_dst = cond
+            if cond_src is not None:
+                cond_src, _ = ensure_sharded(cond_src, 0, shard_info.src_nodes, model_comm_group)
+            if cond_dst is not None:
+                cond_dst, _ = ensure_sharded(cond_dst, 0, shard_info.dst_nodes, model_comm_group)
             cond = (cond_src, cond_dst)
         size = (sum(shard_sizes_src), sum(shard_sizes_dst))
 

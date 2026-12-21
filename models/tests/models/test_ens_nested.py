@@ -1101,3 +1101,232 @@ def test_weighted_coarse_to_fine_attention(graph, models):
     assert torch.equal(weighted["data"].values, plain["data"].values)
     torch.testing.assert_close(equal["lam"].values, plain["lam"].values)
     assert not torch.allclose(weighted["lam"].values, plain["lam"].values, atol=1e-4)
+
+
+# --- fine_level.decoder.noise_injector: noise on the points of the regional dataset ---
+
+SCALES_KM = [0.0, 150.0, 0.0, 150.0, 300.0]  # the test points are about 111 km x 75 km apart
+
+
+def _decoder_noise_config(scales: list[float] | None = None, fine_noise: bool = True) -> DictConfig:
+    """Decoder noise with 5 channels: not the parent's 4 nor the fine mesh's 3."""
+    config = _noise_config(zero_init=True) if fine_noise else _model_config()
+    config.fine_level.decoder.noise_injector = {**config.noise_injector, "noise_channels_dim": 5}
+    if scales is not None:
+        config.fine_level.decoder.noise_length_scales_km = scales
+    return config
+
+
+def _decoder_noise_weights(model) -> dict[str, torch.nn.Parameter]:
+    return {name: p for name, p in model.named_parameters() if ".cond_scale." in name or ".cond_bias." in name}
+
+
+@contextmanager
+def _record_decoder_noise(model):
+    """The decoder's noise before its embedding, per call: (batch ensemble grid, channels)."""
+    noise = []
+    hook = model.fine_decoder_noise_injector.noise_mlp.register_forward_pre_hook(
+        lambda _, args: noise.append(args[0].detach().clone())
+    )
+    try:
+        yield noise
+    finally:
+        hook.remove()
+
+
+def test_without_decoder_noise_the_model_is_unchanged(graph):
+    """Off or absent: the same weights, outputs and RNG stream. On: new keys only, and a checkpoint without the option
+    loads and gives the same outputs, because the new norm weights start at zero."""
+    off_config = _noise_config(zero_init=True)
+    off_config.fine_level.decoder.noise_injector = None
+    off_config.fine_level.decoder.noise_length_scales_km = None
+    runs, states, built = [], [], []
+    for config in (_noise_config(zero_init=True), off_config, _decoder_noise_config(SCALES_KM)):
+        torch.manual_seed(0)
+        model = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+        states.append({key: value.clone() for key, value in model.state_dict().items()})
+        built.append(model)
+    absent, off, on = states
+    assert absent.keys() == off.keys() and all(torch.equal(absent[key], off[key]) for key in absent)
+    assert type(built[1].fine_decoder.proc.layer_norm_attention) is torch.nn.LayerNorm
+    assert built[1].fine_decoder_noise_injector is None
+
+    added = on.keys() - off.keys()
+    assert off.keys() <= on.keys() and all(off[key].shape == on[key].shape for key in off)
+    assert {key.split(".")[0] for key in added} == {"fine_decoder_noise_injector", "fine_decoder"}
+    assert all(".cond_scale." in key or ".cond_bias." in key for key in added if key.startswith("fine_decoder."))
+    assert all(not on[key].any() for key in added if key.startswith("fine_decoder."))
+
+    result = built[2].load_state_dict(absent, strict=False)
+    assert set(result.missing_keys) == added and not result.unexpected_keys
+    for model in built:
+        runs.append(_forecast(model, _inputs(graph[0])))
+    (y_absent, rng_absent), (y_off, rng_off), (y_on, rng_on) = runs
+    assert torch.equal(rng_absent, rng_off) and torch.equal(rng_absent, rng_on)
+    for a, b, c in zip(y_absent, y_off, y_on, strict=True):
+        for name in ("data", "lam"):
+            assert torch.equal(a[name].values, b[name].values) and torch.equal(a[name].values, c[name].values)
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):  # as trained: the same there
+        (y_off, _), (y_on, _) = (_forecast(model, _inputs(graph[0])) for model in built[1:])
+    for b, c in zip(y_off, y_on, strict=True):
+        assert torch.equal(b["lam"].values, c["lam"].values) and torch.equal(b["data"].values, c["data"].values)
+    assert "_fine_decoder_noise_matrices" in built[2].__dict__  # built by the forward
+    assert "_fine_decoder_noise_matrices" not in built[2].__getstate__()
+    pickle.loads(pickle.dumps(built[2]))
+
+
+@pytest.mark.parametrize("fine_noise", [True, False])
+def test_decoder_noise_is_a_third_stream(graph, fine_noise):
+    """The parent and the fine mesh draw what they draw without it; its own draw is new for every sample, member,
+    point and step, is not the fine mesh's, and comes back with the RNG state."""
+    torch.manual_seed(0)
+    base = _noise_config(zero_init=True) if fine_noise else _model_config()
+    plain = _build(AnemoiEnsModelEncProcDecNested, *graph, base)
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, _decoder_noise_config(fine_noise=fine_noise))
+    model.load_state_dict(plain.state_dict(), strict=False)
+    with torch.no_grad():
+        for parameter in _decoder_noise_weights(model).values():
+            parameter.normal_()
+
+    def record(m):
+        names = {"parent": m.noise_injector, "fine": getattr(m, "fine_noise_injector", None)}
+        draws = {name: [] for name, injector in names.items() if injector is not None}
+        hooks = [
+            names[name].noise_mlp.register_forward_pre_hook(lambda _, args, name=name: draws[name].append(args[0].clone()))
+            for name in draws
+        ]
+        run = _forecast(m, _inputs(graph[0], batch_size=2))
+        for hook in hooks:
+            hook.remove()
+        return run, draws
+
+    (y_plain, rng_plain), draws_plain = record(plain)
+    with _record_decoder_noise(model) as noise:
+        (y, rng), draws = record(model)
+        (y_again, _), _ = record(model)
+    assert torch.equal(rng, rng_plain)
+    for name in draws_plain:
+        assert all(torch.equal(a, b) for a, b in zip(draws_plain[name], draws[name], strict=True))
+    for a, b, c in zip(y_plain, y, y_again, strict=True):
+        assert torch.equal(a["data"].values, b["data"].values)
+        assert not torch.equal(a["lam"].values, b["lam"].values)
+        assert torch.equal(b["lam"].values, c["lam"].values)
+
+    num_points = graph[0]["lam"].num_nodes
+    first, second = noise[0], noise[1]
+    assert first.shape == (2 * ENSEMBLE_SIZE * num_points, 5) and torch.equal(first, noise[2])
+    rows = torch.cat([first, second]).reshape(2 * 2 * ENSEMBLE_SIZE, num_points * 5)
+    assert torch.corrcoef(rows).fill_diagonal_(0).abs().max() < 5 / (num_points * 5) ** 0.5
+    assert abs(rows.mean()) < 5 / rows.numel() ** 0.5 and abs(rows.var() - 1) < 5 * (2 / rows.numel()) ** 0.5
+    if fine_noise:
+        size = min(draws["fine"][0].numel(), first.numel())
+        assert not torch.isclose(draws["fine"][0].flatten()[:size], first.flatten()[:size]).any()
+
+
+def test_decoder_noise_makes_members_differ_at_every_point_and_trains(graph):
+    """With equal members and no other noise in the fine stream, the output differs between members at every point
+    once the norm weights are not zero; at zero they get a gradient, and the embedding gets one after them."""
+    torch.manual_seed(0)
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, _decoder_noise_config(SCALES_KM, fine_noise=False))
+    x = _identical_members(_inputs(graph[0]))
+
+    def lam(zero_parent_noise: bool = True):
+        torch.manual_seed(7)
+        if zero_parent_noise:  # the parent's noise is the only other difference between members
+            hook = model.noise_injector.noise_mlp.register_forward_hook(lambda _, __, out: out * 0)
+        try:
+            return _step(model, x, fcstep=0)["lam"].values
+        finally:
+            if zero_parent_noise:
+                hook.remove()
+
+    with torch.no_grad():
+        y = lam()
+    assert torch.equal(y[:, :, 0], y[:, :, 1])
+
+    (lam(False) ** 2).mean().backward()
+    weights = _decoder_noise_weights(model)
+    used = {name: p for name, p in weights.items() if p.grad is not None}
+    assert {name.split(".")[2] for name in used} == {"layer_norm_attention", "layer_norm_mlp_dst"}, sorted(weights)
+    assert all(torch.isfinite(p.grad).all() for p in used.values())
+    assert all(p.grad.abs().sum() > 0 for name, p in used.items() if name.endswith(".weight"))
+
+    with torch.no_grad():
+        for parameter in used.values():
+            parameter.normal_()
+        y = lam()
+    assert ((y[:, :, 0] - y[:, :, 1]).abs().amax(dim=-1) > 0).all()
+    model.zero_grad()
+    (lam(False) ** 2).mean().backward()
+    gradients = [p.grad for name, p in model.named_parameters() if name.startswith("fine_decoder_noise_injector.")]
+    assert gradients and all(g is not None and g.abs().sum() > 0 for g in gradients)
+
+
+def test_decoder_noise_channels_are_smoothed_to_their_length_scale(graph):
+    """White channels are the draw itself; the others are the draw times the kernel matrix of their scale, which
+    keeps variance 1 and correlates neighbours."""
+    from anemoi.models.models.ens_nested import smoothing_matrix
+
+    torch.manual_seed(0)
+    white = _build(AnemoiEnsModelEncProcDecNested, *graph, _decoder_noise_config())
+    smooth = _build(AnemoiEnsModelEncProcDecNested, *graph, _decoder_noise_config(SCALES_KM))
+    smooth.load_state_dict(white.state_dict(), strict=True)  # same keys: the matrices are not saved
+    draws = []
+    for model in (white, smooth):
+        with _record_decoder_noise(model) as noise:
+            _, rng = _forecast(model, _inputs(graph[0], batch_size=2))
+        draws.append((noise, rng))
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16), _record_decoder_noise(smooth) as noise:
+        _forecast(smooth, _inputs(graph[0], batch_size=2))  # the smoothing is the same under autocast
+    assert all(torch.equal(a, b) for a, b in zip(noise, draws[1][0], strict=True))
+    assert torch.equal(draws[0][1], draws[1][1])
+    num_points = graph[0]["lam"].num_nodes
+    coordinates = graph[0]["lam"].x
+    matrices = {scale: smoothing_matrix(coordinates, scale).to_dense() for scale in (150.0, 300.0)}
+    assert set(smooth._fine_decoder_noise_matrices) == set(matrices)
+    for raw, smoothed in zip(draws[0][0], draws[1][0], strict=True):
+        raw, smoothed = (t.reshape(-1, num_points, 5) for t in (raw, smoothed))
+        for channel, scale in enumerate(SCALES_KM):
+            expected = raw[..., channel] if scale == 0 else raw[..., channel] @ matrices[scale].T
+            torch.testing.assert_close(smoothed[..., channel], expected, atol=1e-6, rtol=1e-5)
+
+    near, far = matrices[150.0], matrices[300.0]
+    for matrix in (near, far):
+        torch.testing.assert_close((matrix**2).sum(dim=1), torch.ones(num_points), atol=1e-6, rtol=0)
+        assert (matrix >= 0).all() and (matrix.diagonal() == matrix.amax(dim=1)).all()
+        assert ((matrix > 0) == (matrix > 0).T).all()
+    assert ((near > 0).sum(dim=1) > 1).all() and ((far > 0).sum() > (near > 0).sum())
+    fields = 4000
+    values = torch.randn(fields, num_points) @ near.T
+    assert (values.var(dim=0) - 1).abs().max() < 5 * (2 / fields) ** 0.5  # at every point, the domain's edge included
+    assert (torch.corrcoef(values.T) - near @ near.T).abs().max() < 5 / fields**0.5
+
+
+def test_decoder_noise_config_is_checked(graph, monkeypatch):
+    schema = TypeAdapter(ModelSchema)
+    config = OmegaConf.to_container(_decoder_noise_config(SCALES_KM))
+    config["output_mask"] = {"datasets": {}}
+    decoder = schema.validate_python(config).fine_level.decoder
+    assert decoder.noise_injector.noise_channels_dim == 5 and decoder.noise_length_scales_km == SCALES_KM
+    config["fine_level"]["decoder"]["noise_length_scales_km"] = SCALES_KM[:4]
+    with pytest.raises(ValidationError, match="has 4 values"):
+        schema.validate_python(config)
+    config["fine_level"]["decoder"]["noise_injector"] = None
+    with pytest.raises(ValidationError, match="noise_length_scales_km needs"):
+        schema.validate_python(config)
+
+    config = _decoder_noise_config(SCALES_KM[:4])
+    with pytest.raises(ValueError, match="has 4 values"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+    config = _model_config()
+    config.fine_level.decoder.noise_length_scales_km = SCALES_KM
+    with pytest.raises(ValueError, match="noise_length_scales_km needs"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+
+    torch.manual_seed(0)
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, _decoder_noise_config(SCALES_KM))
+    monkeypatch.setattr("anemoi.models.models.ens_nested.model_is_distributed", lambda group: True)
+    with pytest.raises(NotImplementedError, match="all points on one rank"):
+        model._fine_decoder_noise(
+            torch.zeros(4, 8), graph[0]["lam"].x, batch_size=1, ensemble_size=1, model_comm_group=object()
+        )

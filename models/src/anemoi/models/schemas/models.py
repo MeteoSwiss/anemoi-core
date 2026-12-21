@@ -15,7 +15,7 @@ from typing import Annotated, Any, ClassVar, Literal, Optional, Union
 
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt, model_validator
+from pydantic import Field, NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt, model_validator
 
 from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.models.models.target_features import VALID_TARGET_FEATURES
@@ -392,6 +392,26 @@ class FineLevelDecoderSchema(BaseModel):
     "Decoder target node features of the fine-level dataset."
     mapper: GraphTransformerDecoderSchema
     "Mapper from the fine mesh to the fine-level dataset."
+    noise_injector: Optional[NoiseConditioningSchema] = Field(default=None)
+    """Independent noise per member and point of the fine-level dataset, embedded and given to the decoder's layer
+    norms at those points, which become AffineConditionalLayerNorm: same weights, effect zero at first. Off if None."""
+    noise_length_scales_km: Optional[list[NonNegativeFloat]] = Field(default=None, examples=[[0, 0, 1.5, 1.5]])
+    """One length scale per drawn noise channel (noise_channels_dim): the channel is smoothed over the points with a
+    kernel of that standard deviation, variance still 1; 0 leaves it white. Needs noise_injector; all white if None."""
+
+    @model_validator(mode="after")
+    def check_noise_length_scales(self) -> FineLevelDecoderSchema:
+        if self.noise_length_scales_km is not None:
+            if self.noise_injector is None:
+                msg = "fine_level.decoder.noise_length_scales_km needs fine_level.decoder.noise_injector."
+                raise ValueError(msg)
+            if len(self.noise_length_scales_km) != self.noise_injector.noise_channels_dim:
+                msg = (
+                    f"fine_level.decoder.noise_length_scales_km has {len(self.noise_length_scales_km)} values, "
+                    f"the noise {self.noise_injector.noise_channels_dim} channels."
+                )
+                raise ValueError(msg)
+        return self
 
 
 class CoarseToFineSchema(GraphTransformerDecoderSchema):
