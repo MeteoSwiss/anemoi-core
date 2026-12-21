@@ -254,9 +254,34 @@ def test_weight_only_attention_is_the_normalised_weight():
         seen["expected"] = torch.zeros_like(output).index_add_(0, index[1], (value[index[0]] + edges) * share[:, None])
 
     mapper.proc.conv.register_forward_hook(spy, with_kwargs=True)
+    mapper.proc.WEIGHT_ONLY_FAST_PATH = False  # through the attention kernel; the sparse product is checked below
     _run(mapper, x, edge_index, torch.cat([weight, features], 1))
     assert seen["scores"] == (0.0, 0.0)
     torch.testing.assert_close(seen["out"], seen["expected"])
+
+
+@pytest.mark.parametrize("zero_weights", [False, True])
+def test_weight_only_sparse_product_equals_the_attention_kernel(zero_weights):
+    """Values and gradients of the sparse product (the default) are those of the attention with zero queries and keys."""
+    x, edge_index, features, weight = _inputs()
+    if zero_weights:  # a node whose edges all have weight zero attends evenly
+        weight[edge_index[1] == 0] = 0.0
+    mapper = _mapper(True, attention_weight_only=True)
+    results = []
+    for fast in (False, True):
+        mapper.proc.WEIGHT_ONLY_FAST_PATH = fast
+        mapper.zero_grad()
+        inputs = tuple(t.clone().requires_grad_() for t in x)
+        edge_features = features.clone().requires_grad_()
+        out = _run(mapper, inputs, edge_index, torch.cat([weight, edge_features], 1))
+        out.square().sum().backward()
+        grads = [inputs[0].grad, inputs[1].grad, edge_features.grad] + [p.grad for p in mapper.parameters()]
+        results.append((out.detach(), grads))
+    torch.testing.assert_close(results[1][0], results[0][0])
+    for fast, slow in zip(results[1][1], results[0][1], strict=True):
+        assert (fast is None) == (slow is None)
+        if fast is not None:
+            torch.testing.assert_close(fast, slow)
 
 
 def test_weight_only_has_no_queries_and_keys_and_trains_all_it_has():

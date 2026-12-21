@@ -38,8 +38,43 @@ def _update_variables(
     The values are those of ``data[..., indices] = func(data[..., indices])``, but the backward pass is cheaper: the
     gradient of an indexed read is added to zeros of the size of ``data`` with sorted indices.
     """
-    indices = indices.to(data.device)
-    return data.index_copy(-1, indices, func(data.index_select(-1, indices)))
+    order = [int(i) for i in torch.as_tensor(indices).tolist()]
+    runs = column_runs(order) if order == sorted(order) else None  # func may hold one value per variable, in this order
+    if runs is None:
+        indices = indices.to(data.device)
+        return data.index_copy(-1, indices, func(data.index_select(-1, indices)))
+    old = [data.narrow(-1, column, n) for column, _, n in runs]
+    # contiguous, as an index_select: elementwise kernels may round a strided view differently in their last bit
+    new = func(torch.cat(old, -1) if len(old) > 1 else old[0].contiguous())
+    out, k = data.clone(), 0
+    for column, _, n in runs:
+        out.narrow(-1, column, n).copy_(new.narrow(-1, k, n))
+        k += n
+    return out
+
+
+MAX_COLUMN_RUNS = 32
+
+
+def column_runs(indices) -> list[tuple[int, int, int]] | None:
+    """Runs of neighbouring columns among ``indices``: (first column, its position in ``indices``, length), by column.
+
+    A run is a block of the last dimension that can be read and written as a view: a copy of the tensor with a few
+    columns changed is then a clone and an in-place operation on each run, not an index kernel along the last
+    dimension (slow in both passes) nor an indexed assignment (slow backward). None when ``indices`` repeat or
+    fall into more than MAX_COLUMN_RUNS runs: then indexing is the cheaper way.
+    """
+    idx = [int(i) for i in (indices.tolist() if isinstance(indices, torch.Tensor) else indices)]
+    if not idx or len(set(idx)) != len(idx):
+        return None
+    runs = []
+    for k in sorted(range(len(idx)), key=idx.__getitem__):
+        column = idx[k]
+        if runs and column == runs[-1][0] + runs[-1][2] and k == runs[-1][1] + runs[-1][2]:
+            runs[-1][2] += 1
+        else:
+            runs.append([column, k, 1])
+    return None if len(runs) > MAX_COLUMN_RUNS else [tuple(r) for r in runs]
 
 
 class BaseBounding(nn.Module, ABC):

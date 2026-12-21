@@ -18,6 +18,7 @@ import torch
 from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.typing import Adj, OptPairTensor, Size
+from torch_geometric.utils import softmax as softmax_pyg
 
 from anemoi.models.distributed.graph import (
     all_to_all_transpose,
@@ -693,6 +694,56 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
         return query, key, value, edges
 
+    # The weight-only attention as a sparse matrix product, without per-edge tensors of all channels (see below).
+    WEIGHT_ONLY_FAST_PATH = True
+
+    def _weight_only_fast_path(self, edge_log_weight: Optional[Tensor]) -> bool:
+        return (
+            self.WEIGHT_ONLY_FAST_PATH
+            and getattr(self, "weight_only_attention", False)
+            and edge_log_weight is not None
+            and getattr(self, "shard_strategy", "edges") == "edges"
+            and isinstance(self.edge_pre_mlp, nn.Identity)
+            and isinstance(self.lin_edge, nn.Linear)
+        )
+
+    def weight_only_attention_sum(
+        self,
+        x_src: Tensor,
+        edge_features: Tensor,
+        edge_log_weight: Tensor,
+        edge_index: Adj,
+        size: Union[int, tuple[int, int]],
+    ) -> Tensor:
+        """sum_j a_ij (v_j + e_ij) with a = softmax_j(log w_ij): what both attention backends compute when queries and
+        keys are zero, as one sparse product A v plus the edge term W (A f) + b, where e_ij = W f_ij + b.
+
+        lin_edge is linear and a_ij sums to one over the edges of node i (to zero if it has none), so the edge term
+        needs only the edge features aggregated per node; no tensor of edges x channels is built, neither for the
+        values nor for the edge embedding. The sums run in float32. Output: (nodes, heads * channels), like the
+        attention.
+        """
+        num_src, num_dst = (size, size) if isinstance(size, int) else size
+        src, dst = edge_index[0], edge_index[1]
+        alpha = softmax_pyg(edge_log_weight.float(), dst, num_nodes=num_dst)  # (edges,), float32, no gradient
+        value = self.lin_value(x_src)
+        out_dtype = value.dtype
+        with torch.autocast(device_type=value.device.type, enabled=False):
+            order = torch.argsort(dst, stable=True)
+            crow = torch.zeros(num_dst + 1, dtype=torch.int64, device=dst.device)
+            crow[1:] = torch.cumsum(torch.bincount(dst, minlength=num_dst), 0)
+            adj = torch.sparse_csr_tensor(
+                crow, src[order], alpha[order], size=(num_dst, num_src), device=alpha.device, dtype=torch.float32
+            )
+            out = torch.sparse.mm(adj, value.float())
+            f = edge_features.float()
+            agg_f = torch.zeros(num_dst, f.shape[1], device=f.device, dtype=f.dtype).index_add_(0, dst, f * alpha[:, None])
+            out = out + nn.functional.linear(agg_f, self.lin_edge.weight.float())
+            if self.lin_edge.bias is not None:
+                row_sum = torch.zeros(num_dst, device=alpha.device, dtype=alpha.dtype).index_add_(0, dst, alpha)
+                out = out + row_sum[:, None] * self.lin_edge.bias.float()
+        return out.to(out_dtype)
+
     def split_edge_weight(self, edge_attr: Tensor) -> tuple[Tensor, Optional[Tensor]]:
         """The edge features, and with ``weighted_attention`` the log of the edge weights (float32, one per edge).
 
@@ -1089,9 +1140,15 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         x_r = self.lin_self(x[1])
 
         edge_features, edge_log_weight = self.split_edge_weight(edge_attr)
-        query, key, value, edges = self.get_qkve(x, edge_features)
+        if self._weight_only_fast_path(edge_log_weight):
+            out = self.weight_only_attention_sum(x[0], edge_features, edge_log_weight, edge_index, size)
+            query = None
+        else:
+            query, key, value, edges = self.get_qkve(x, edge_features)
 
-        if self.shard_strategy == "heads":
+        if query is None:
+            pass
+        elif self.shard_strategy == "heads":
             out = self._forward_heads_sharded_attention(
                 query,
                 key,

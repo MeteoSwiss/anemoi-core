@@ -32,6 +32,7 @@ from anemoi.models.distributed.shapes import (
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.aggregator import hidden_coverage
 from anemoi.models.layers.bounding import apply_boundings
+from anemoi.models.layers.bounding import column_runs
 from anemoi.models.layers.graph_provider import BaseGraphProvider, create_graph_provider
 from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET, NoOpNodeEmbedder, is_noop_node_embedder_config
 from anemoi.models.layers.processor import NoOpProcessor
@@ -713,6 +714,20 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         assert x_skip.shape[1] == pred.values.shape[1], (
             f"Residual time dimension ({x_skip.shape[1]}) must match output time dimension ({pred.values.shape[1]})."
         )
+        # Runs of neighbouring columns as views, changed in place in a clone: no index kernel along the last dimension.
+        runs = column_runs(self._internal_output_idx[dataset_name])
+        input_runs = column_runs(self._internal_input_idx[dataset_name])
+        if runs is not None and input_runs is not None:
+            input_idx = [int(i) for i in self._internal_input_idx[dataset_name]]
+            if input_idx == list(range(input_idx[0], input_idx[0] + len(input_idx))):
+                skip = x_skip.narrow(-1, input_idx[0], len(input_idx))
+            else:
+                skip = x_skip.index_select(-1, torch.as_tensor(input_idx, device=x_skip.device))
+            skip = skip.to(pred.values.dtype)
+            values = pred.values.clone()
+            for column, k, n in runs:
+                values.narrow(-1, column, n).add_(skip.narrow(-1, k, n))
+            return pred.clone(values=values)
         # index_select and index_add instead of an indexed `+=`, whose backward pass is slower and needs more memory.
         output_idx = torch.as_tensor(self._internal_output_idx[dataset_name], device=pred.values.device)
         input_idx = torch.as_tensor(self._internal_input_idx[dataset_name], device=x_skip.device)
