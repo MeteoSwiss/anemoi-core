@@ -398,6 +398,12 @@ class FineLevelDecoderSchema(BaseModel):
     noise_length_scales_km: Optional[list[NonNegativeFloat]] = Field(default=None, examples=[[0, 0, 1.5, 1.5]])
     """One length scale per drawn noise channel (noise_channels_dim): the channel is smoothed over the points with a
     kernel of that standard deviation, variance still 1; 0 leaves it white. Needs noise_injector; all white if None."""
+    noise_free_variables: Optional[list[str]] = Field(default=None, examples=[["CLCT", "TOT_PREC_6H"]])
+    """Outputs taken from a second pass of the decoder with the noise at zero: no noise of their own at the points.
+    Needs noise_injector. Costs one more pass of the decoder."""
+    attention_start_from_weights: bool = Field(default=False)
+    """Learned decoder attention that starts as the fixed blend of attention_weight_attribute: the scale of the query
+    norm starts at zero. Needs qk_norm and attention_weight_only false in the mapper."""
 
     @model_validator(mode="after")
     def check_noise_length_scales(self) -> FineLevelDecoderSchema:

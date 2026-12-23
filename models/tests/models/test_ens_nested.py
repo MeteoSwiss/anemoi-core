@@ -1330,3 +1330,85 @@ def test_decoder_noise_config_is_checked(graph, monkeypatch):
         model._fine_decoder_noise(
             torch.zeros(4, 8), graph[0]["lam"].x, batch_size=1, ensemble_size=1, model_comm_group=object()
         )
+
+
+# --- fine_level.decoder.noise_free_variables and attention_start_from_weights ---
+
+
+def test_noise_free_variables_come_from_a_pass_without_decoder_noise(graph):
+    """The listed outputs are those of the decoder at zero noise: equal between members that differ only by the
+    decoder noise, and equal to a model whose noise is zeroed. The other outputs keep the noise; the RNG is the same."""
+    torch.manual_seed(0)
+    config = _decoder_noise_config(SCALES_KM, fine_noise=False)
+    noisy = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+    config.fine_level.decoder.noise_free_variables = ["d"]
+    model = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+    model.load_state_dict(noisy.state_dict())
+    with torch.no_grad():
+        for parameter in [*_decoder_noise_weights(model).values(), *_decoder_noise_weights(noisy).values()]:
+            parameter.normal_(generator=torch.Generator().manual_seed(3))
+    x = _identical_members(_inputs(graph[0]))
+
+    def lam(m, zero_decoder_noise: bool = False):
+        torch.manual_seed(7)
+        hooks = [m.noise_injector.noise_mlp.register_forward_hook(lambda _, __, out: out * 0)]
+        if zero_decoder_noise:
+            hooks.append(m.fine_decoder_noise_injector.noise_mlp.register_forward_pre_hook(lambda _, a: (a[0] * 0,)))
+        try:
+            with torch.no_grad():
+                return _step(m, x, fcstep=0)["lam"].values
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+    y, y_noisy, y_still = lam(model), lam(noisy), lam(noisy, zero_decoder_noise=True)
+    d = VARIABLES["lam"].index("d")
+    others = [i for i in range(len(VARIABLES["lam"])) if i != d]
+    assert torch.equal(y[..., d], y_still[..., d])
+    assert torch.equal(y[:, :, 0, :, d], y[:, :, 1, :, d])
+    assert torch.equal(y[..., others], y_noisy[..., others])
+    assert ((y[:, :, 0, :, others] - y[:, :, 1, :, others]).abs().amax(dim=-1) > 0).all()
+
+    config.fine_level.decoder.noise_free_variables = ["nope"]
+    with pytest.raises(ValueError, match="not outputs"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+    config = _model_config()
+    config.fine_level.decoder.noise_free_variables = ["d"]
+    with pytest.raises(ValueError, match="needs fine_level.decoder.noise_injector"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+
+
+def test_learned_decoder_attention_starts_as_the_fixed_blend(graph):
+    """With attention_start_from_weights, a model with queries and keys gives what the weight-only decoder gives with
+    the same weights, and its query norm gets a gradient, so the attention can leave the blend."""
+    weighted_graph = graph[0].clone()
+    edges = weighted_graph["hidden_fine", "to", "lam"]
+    edges.weight = torch.rand(edges.edge_index.shape[1], 1, generator=torch.Generator().manual_seed(5)) + 0.1
+
+    def build(weight_only: bool):
+        config = _model_config()
+        config.fine_level.decoder.mapper.attention_weight_attribute = "weight"
+        config.fine_level.decoder.mapper.attention_weight_only = weight_only
+        config.fine_level.decoder.mapper.qk_norm = True
+        if not weight_only:
+            config.fine_level.decoder.attention_start_from_weights = True
+        torch.manual_seed(0)
+        return _build(AnemoiEnsModelEncProcDecNested, weighted_graph, graph[1], config)
+
+    fixed, learned = build(True), build(False)
+    result = learned.load_state_dict(fixed.state_dict(), strict=False)
+    assert not result.unexpected_keys
+    assert {k.split(".")[-2] for k in result.missing_keys} == {"lin_key", "lin_query", "q_norm", "k_norm"}
+    torch.nn.init.zeros_(learned.fine_decoder.proc.q_norm.weight)  # the load leaves missing keys as they were built
+    x = _inputs(graph[0])
+    with torch.no_grad():
+        (y_fixed, _), (y_learned, _) = _forecast(fixed, x), _forecast(learned, x)
+    for a, b in zip(y_fixed, y_learned, strict=True):
+        torch.testing.assert_close(a["lam"].values, b["lam"].values)
+    (_step(learned, x, fcstep=0)["lam"].values ** 2).mean().backward()
+    assert learned.fine_decoder.proc.q_norm.weight.grad.abs().sum() > 0
+
+    config = _model_config()
+    config.fine_level.decoder.attention_start_from_weights = True
+    with pytest.raises(ValueError, match="attention_start_from_weights needs"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, config)

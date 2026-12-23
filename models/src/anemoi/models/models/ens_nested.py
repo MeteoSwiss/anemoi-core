@@ -413,6 +413,31 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             edge_dim=self.fine_decoder_graph_provider.edge_dim,
             **decoder_kwargs,
         )
+        if fine_level.decoder.get("attention_start_from_weights", False):
+            # Learned attention that starts as the fixed blend: with the query norm's scale at zero every score is 0,
+            # and the attention is softmax(log w) = w / sum(w). The scale then grows from the gradient of the loss.
+            block = self.fine_decoder.proc
+            if not (block.weighted_attention and not block.weight_only_attention and block.qk_norm):
+                raise ValueError(
+                    "fine_level.decoder.attention_start_from_weights needs attention_weight_attribute, qk_norm and "
+                    "attention_weight_only false in fine_level.decoder.mapper."
+                )
+            torch.nn.init.zeros_(block.q_norm.weight)
+        self.fine_decoder_noise_free_variables = tuple(fine_level.decoder.get("noise_free_variables") or ())
+        if self.fine_decoder_noise_free_variables:
+            if self.fine_decoder_noise_injector is None:
+                raise ValueError("fine_level.decoder.noise_free_variables needs fine_level.decoder.noise_injector.")
+            name_to_index = self.data_indices[self.fine_dataset].model.output.name_to_index
+            missing = [v for v in self.fine_decoder_noise_free_variables if v not in name_to_index]
+            if missing:
+                raise ValueError(f"fine_level.decoder.noise_free_variables: {missing} are not outputs of the model.")
+            self.register_buffer(
+                "fine_decoder_noise_free_mask",
+                torch.zeros(len(name_to_index), dtype=torch.bool).index_fill_(
+                    0, torch.as_tensor([name_to_index[v] for v in self.fine_decoder_noise_free_variables]), True
+                ),
+                persistent=False,
+            )
 
         assert self.fine_encoder.hidden_dim == num_channels and self.fine_processor.num_channels == num_channels, (
             f"fine_level.encoder and fine_level.processor must have fine_level.num_channels ({num_channels}) channels, "
@@ -660,6 +685,34 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             keep_x_dst_sharded=latent.in_out_sharded[name],
             **decoder_kwargs,
         )
+        # Absent in models pickled before fine_level.decoder.noise_free_variables existed.
+        if getattr(self, "fine_decoder_noise_free_variables", ()):
+            # These outputs come from a second pass of the decoder with the noise at zero (its embedding of zero noise):
+            # members then differ in them only as far as the fine nodes differ. The other outputs keep the noise.
+            decoder_kwargs["cond"] = (
+                None,
+                self._fine_decoder_noise(
+                    x_target,
+                    target_template.coordinates,
+                    batch_size=batch.batch_size,
+                    ensemble_size=batch.ensemble_size,
+                    model_comm_group=model_comm_group,
+                    zero=True,
+                ),
+            )
+            x_out_still = self.fine_decoder(
+                (x_fine_proc, x_target),
+                batch_size=batch_size,
+                shard_info=BipartiteGraphShardInfo(
+                    src_nodes=shard_sizes_fine, dst_nodes=flat_template.shard_sizes, edges=edge_shard_sizes
+                ),
+                edge_attr=edge_attr.to(dtype=x_fine_proc.dtype),
+                edge_index=edge_index,
+                model_comm_group=model_comm_group,
+                keep_x_dst_sharded=latent.in_out_sharded[name],
+                **decoder_kwargs,
+            )
+            x_out = torch.where(self.fine_decoder_noise_free_mask, x_out_still, x_out)
         return self._assemble_output(
             x_out,
             source.x_skip,
@@ -799,8 +852,11 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         batch_size: int,
         ensemble_size: int,
         model_comm_group: Optional[ProcessGroup] = None,
+        zero: bool = False,
     ) -> Tensor:
         """The embedded noise of the decoder: one draw per sample, member and point of the regional dataset.
+
+        With ``zero``, the embedding of noise that is zero everywhere (for ``noise_free_variables``).
 
         Drawn as the fine-mesh noise is (see :meth:`_fine_independent_noise`), from the next stream of the
         same RNG state: the parent's and the fine mesh's draws are the ones they make without it. Channels
@@ -825,6 +881,8 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
                         out[:, :, channels] = smooth.reshape(grid_size, -1, len(channels)).to(out.dtype)
                 return out.permute(1, 0, 2).reshape(noise.shape).to(noise.dtype)
 
+        if zero:
+            transform = torch.zeros_like
         return self._draw_from_own_stream(
             self.fine_decoder_noise_injector,
             x_target,
